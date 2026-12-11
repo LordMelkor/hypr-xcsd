@@ -313,10 +313,12 @@ def run_toolkit(nested, pointer, events, mode, fixtures):
         print('INFO ' + mode + ': decoration mode requests=' + repr(modes), flush=True)
         # The last mode the window was told must match its bar: client-side
         # with the bar hidden, server-side with it (1 client, 2 server).
-        told = re.findall(r'(?:zxdg_toplevel_decoration_v1[#@]\d+\.configure|org_kde_kwin_server_decoration[#@]\d+\.mode)\((\d+)\)', protocol)
+        told = re.findall(DECORATION_TOLD, protocol)
         if told:
             check(told[-1] == ('1' if expected_tag else '2'), mode + ': last decoration mode told matches the bar', told)
-            check(len(told) <= 6, mode + ': decoration mode settles (no tug of war)', told)
+            time.sleep(1)
+            check(len(decoration_events(fixture)) == len(decoration_events(fixture, protocol)),
+                  mode + ': decoration mode settles (no new events for 1 s)', told)
         if mode.startswith('gtk'):
             report = fixture.command('controls', event='controls')
             print('INFO ' + mode + ': controls=' + json.dumps(report), flush=True)
@@ -388,6 +390,38 @@ def run_toolkit(nested, pointer, events, mode, fixtures):
         check(False, mode + ': fixture/check execution', repr(error))
     finally:
         fixture.close()
+
+
+DECORATION_TOLD = r'(?:zxdg_toplevel_decoration_v1[#@]\d+\.configure|org_kde_kwin_server_decoration[#@]\d+\.mode)\((\d+)\)'
+
+
+def decoration_events(fixture, protocol=None):
+    return re.findall(r'(?:zxdg_toplevel_decoration_v1|org_kde_kwin_server_decoration)[#@]\d+\.\w+\(\d+\)',
+                      fixture.protocol() if protocol is None else protocol)
+
+
+def run_decoration_lifecycle(nested, fixtures):
+    """A window with a decoration object (GTK3 header bar, KDE protocol): unload
+    tells it Hyprland's server side again and untags it; load tells it client
+    side and tags it."""
+    fixture = Fixture(nested, 'gtk3-headerbar')
+    fixtures.append(fixture)
+    client = wait_for(fixture.client)
+    if not check(client, 'decoration lifecycle: gtk3-headerbar window mapped'):
+        return
+    fixture.address = client['address']
+
+    def state():
+        told = re.findall(DECORATION_TOLD, fixture.protocol())
+        return 'wayland-csd' in tags(fixture.client() or {}), told[-1] if told else None
+
+    check(wait_for(state, lambda v: v == (True, '1')) == (True, '1'), 'decoration lifecycle: loaded: tagged, told client side')
+    nested.plugin('unload', PLUGIN)
+    after = wait_for(state, lambda v: v == (False, '2'))
+    check(after == (False, '2'), 'decoration lifecycle: unload untags, tells server side', after)
+    nested.plugin('load', PLUGIN)
+    after = wait_for(state, lambda v: v == (True, '1'))
+    check(after == (True, '1'), 'decoration lifecycle: load tags, tells client side', after)
 
 
 def run_lifecycle(nested, fixtures):
@@ -471,6 +505,8 @@ def main():
                 run_toolkit(nested, pointer, events, mode, fixtures)
             if 'gtk4' in modes:
                 run_lifecycle(nested, fixtures)
+            if 'gtk3-headerbar' in modes:
+                run_decoration_lifecycle(nested, fixtures)
         except BaseException as error:
             check(False, 'nested test execution', repr(error))
         finally:
