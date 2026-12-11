@@ -299,10 +299,8 @@ static void onPong(xcb_window_t id, uint32_t seq) {
 static int onIconicTimer(void* data) {
     auto& e = *static_cast<SIconicWindow*>(data);
     try {
-        if (e.state == Xcsd::Iconic::Pending)
-            stepIconic(e, Xcsd::IconicEvent::GraceExpired);
-        else if (e.state == Xcsd::Iconic::Hiding || e.state == Xcsd::Iconic::Bouncing)
-            stepIconic(e, Xcsd::IconicEvent::Acked); // pong, no ping support, or timeout
+        if (Xcsd::iconicWaits(e.state))
+            stepIconic(e, Xcsd::iconicTimeout(e.state)); // grace, or pong / no ping support / timeout
     } catch (...) {}
     return 0;
 }
@@ -334,14 +332,16 @@ static void stepIconic(SIconicWindow& e, Xcsd::IconicEvent event) {
     auto toldIconic = [](Iconic s) { return s == Iconic::Hiding || s == Iconic::Reported || s == Iconic::Bouncing; };
 
     bool ok = true;
-    if (step.next == Iconic::Pending && (prev != Iconic::Pending || event == Xcsd::IconicEvent::Request))
-        ok = armIconicTimer(e, Xcsd::ICONIFY_HIDE_GRACE_MS); // a new click restarts the grace
-    else if (step.report == Xcsd::IconicReport::IconicAwaitAck)
-        ok = armIconicTimer(e, Xcsd::ICONIFY_ACK_TIMEOUT_MS); // a hung app's answer times out
-    else if (step.next == Iconic::Bouncing && prev == Iconic::Hiding) // restored before it answered
-        ok = armIconicTimer(e, e.ponged ? 1 : Xcsd::ICONIFY_ACK_TIMEOUT_MS);
-    else if (step.next == Iconic::Reported && prev != Iconic::Reported)
-        armIconicTimer(e, 0); // disarm
+    switch (Xcsd::iconicTimer(prev, event, step, e.ponged)) {
+        case Xcsd::IconicTimer::Grace: ok = armIconicTimer(e, Xcsd::ICONIFY_HIDE_GRACE_MS); break;
+        case Xcsd::IconicTimer::AckTimeout: ok = armIconicTimer(e, Xcsd::ICONIFY_ACK_TIMEOUT_MS); break;
+        case Xcsd::IconicTimer::Settle: ok = armIconicTimer(e, 1); break;
+        case Xcsd::IconicTimer::Disarm:
+            if (e.timer)
+                armIconicTimer(e, 0);
+            break;
+        case Xcsd::IconicTimer::Keep: break;
+    }
     if (!ok) {
         dbg("iconic: no timer");
         step = {Iconic::None, toldIconic(prev) ? Xcsd::IconicReport::Normal : Xcsd::IconicReport::Nothing};

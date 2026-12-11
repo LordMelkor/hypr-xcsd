@@ -149,6 +149,35 @@ constexpr IconicStep iconicStep(Iconic s, IconicEvent e) {
     }
     return {Iconic::None};
 }
+// Each record has one timer, and the states that wait need it running:
+// Pending waits for the desktop (grace), Hiding and Bouncing for the app's
+// answer (ack timeout). So no record waits forever: when the timer fires,
+// Pending gets GraceExpired and Hiding/Bouncing get Acked (iconicTimeout).
+//   Grace       (re)start the desktop's grace: entering Pending, or a new click
+//   AckTimeout  a new ping went out, or a restore came before the answer
+//   Settle      the answer already came: finish on the next loop turn
+//   Disarm      nothing left to wait for (Reported, or the record ends)
+//   Keep        a self-loop of a waiting state: its timer is already running
+// An app without _NET_WM_PING has no answer to wait for; the runtime then
+// shortens AckTimeout to ICONIFY_NO_PING_MS.
+enum class IconicTimer { Keep, Grace, AckTimeout, Settle, Disarm };
+constexpr bool iconicWaits(Iconic s) {
+    return s == Iconic::Pending || s == Iconic::Hiding || s == Iconic::Bouncing;
+}
+constexpr IconicTimer iconicTimer(Iconic prev, IconicEvent e, IconicStep step, bool answered) {
+    if (step.next == Iconic::Pending)
+        return prev != Iconic::Pending || e == IconicEvent::Request ? IconicTimer::Grace : IconicTimer::Keep;
+    if (step.report == IconicReport::IconicAwaitAck)
+        return IconicTimer::AckTimeout;
+    if (step.next == Iconic::Bouncing && prev == Iconic::Hiding)
+        return answered ? IconicTimer::Settle : IconicTimer::AckTimeout;
+    if (!iconicWaits(step.next))
+        return IconicTimer::Disarm;
+    return IconicTimer::Keep;
+}
+constexpr IconicEvent iconicTimeout(Iconic s) {
+    return s == Iconic::Pending ? IconicEvent::GraceExpired : IconicEvent::Acked;
+}
 // Unloading mid-request: the app may still be latched, so the next load must
 // finish the answer.
 constexpr bool iconicUnfinished(Iconic s) {

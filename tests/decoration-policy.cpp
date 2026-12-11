@@ -114,6 +114,42 @@ int main() {
         assert(iconicStep(s, Unhidden) == IconicStep{Iconic::Bouncing});
         assert(iconicStep(Iconic::Bouncing, Acked) == (IconicStep{Iconic::None, R::Normal}));
     }
+    // The timer: no record waits without one running, and its firing ends the wait.
+    using Xcsd::IconicTimer, Xcsd::iconicTimer, Xcsd::iconicWaits, Xcsd::iconicTimeout;
+    for (auto s : STATES)
+        for (auto e : ALL)
+            for (bool answered : {false, true}) {
+                const auto step = iconicStep(s, e);
+                const auto t    = iconicTimer(s, e, step, answered);
+                if (iconicWaits(step.next)) {
+                    assert(t != IconicTimer::Disarm);
+                    // Keep only where the same wait goes on with its timer running:
+                    // a self-loop, or Bouncing -> Hiding on the same ping.
+                    auto awaitsAnswer = [](Iconic x) { return x == Iconic::Hiding || x == Iconic::Bouncing; };
+                    if (t == IconicTimer::Keep)
+                        assert(s == step.next || (awaitsAnswer(s) && awaitsAnswer(step.next)));
+                    // A new click's request gets its own grace.
+                    if (e == Request && step.next == Iconic::Pending)
+                        assert(t == IconicTimer::Grace);
+                } else
+                    assert(t == IconicTimer::Disarm);
+                // A new ping is always given the full answer timeout.
+                if (step.report == R::IconicAwaitAck)
+                    assert(t == IconicTimer::AckTimeout);
+                // Settling at once only after the answer came.
+                if (t == IconicTimer::Settle)
+                    assert(answered);
+            }
+    // Firing only the timer ends every wait: grace, then at most one answer timeout.
+    for (auto s : STATES) {
+        auto cur = s;
+        for (int i = 0; i < 3 && iconicWaits(cur); i++)
+            cur = iconicStep(cur, iconicTimeout(cur)).next;
+        assert(!iconicWaits(cur));
+    }
+    // The case the adversarial review found: a carried-out minimize waits for
+    // the answer with the timeout running, not disarmed.
+    assert(iconicTimer(Iconic::Pending, Hidden, iconicStep(Iconic::Pending, Hidden), false) == IconicTimer::AckTimeout);
     // Unload hand-off: exactly the states whose answer is still owed.
     for (auto s : STATES)
         assert(Xcsd::iconicUnfinished(s) == (s == Iconic::Pending || s == Iconic::Hiding || s == Iconic::Bouncing));
