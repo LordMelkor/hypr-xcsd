@@ -127,6 +127,17 @@ namespace XcsdPrivate {
         friend type get(KdeDecorations);
     };
     template struct Member<KdeDecorations, &CServerDecorationKDEProtocol::m_decos>;
+    // And each decoration object's resource, to tell the window its mode.
+    struct XdgDecorationResource {
+        using type = SP<CZxdgToplevelDecorationV1> CXDGDecoration::*;
+        friend type get(XdgDecorationResource);
+    };
+    template struct Member<XdgDecorationResource, &CXDGDecoration::m_resource>;
+    struct KdeDecorationResource {
+        using type = SP<COrgKdeKwinServerDecoration> CServerDecorationKDE::*;
+        friend type get(KdeDecorationResource);
+    };
+    template struct Member<KdeDecorationResource, &CServerDecorationKDE::m_resource>;
 #endif
 }
 
@@ -729,27 +740,67 @@ static SP<CXDGToplevelResource> xdgToplevel(const PHLWINDOW& w) {
     return xdg ? xdg->m_toplevel.lock() : nullptr;
 }
 
-static bool waylandDrawsOwnFrame(const PHLWINDOW& w, const SP<CXDGToplevelResource>& toplevel) {
+// A window's decoration objects, and what it asked each for its frame.
+struct SFrameRequests {
+    CXDGDecoration*       xdg = nullptr;
+    CServerDecorationKDE* kde = nullptr;
+    Xcsd::FrameAsk        xdgAsk = Xcsd::FrameAsk::Absent, kdeAsk = Xcsd::FrameAsk::Absent;
+    bool                  ownFrame() const {
+        return Xcsd::drawsOwnFrame(xdgAsk, kdeAsk);
+    }
+};
+
+static SFrameRequests frameRequests(const PHLWINDOW& w, const SP<CXDGToplevelResource>& toplevel) {
     using XcsdPrivate::ToplevelResource, XcsdPrivate::XdgDecorations, XcsdPrivate::KdeDecorations;
-    auto xdg = Xcsd::FrameAsk::Absent, kde = Xcsd::FrameAsk::Absent;
+    SFrameRequests r;
     if (PROTO::xdgDecoration) {
         // Looked up by the live toplevel's resource, never by walking the map:
         // a key can outlive its toplevel while a client is torn down.
         const auto& resource = toplevel.get()->*get(ToplevelResource{});
         const auto& decos    = PROTO::xdgDecoration.get()->*get(XdgDecorations{});
         if (resource && resource->resource())
-            if (const auto it = decos.find(resource->resource()); it != decos.end() && it->second && it->second->good())
-                xdg = Xcsd::frameAsk(true, it->second->mostRecentlyRequested);
+            if (const auto it = decos.find(resource->resource()); it != decos.end() && it->second && it->second->good()) {
+                r.xdg    = it->second.get();
+                r.xdgAsk = Xcsd::frameAsk(true, r.xdg->mostRecentlyRequested);
+            }
     }
     if (const auto surf = w->resource(); surf && PROTO::serverDecorationKDE) {
         for (const auto& d : PROTO::serverDecorationKDE.get()->*get(KdeDecorations{})) {
             if (d && d->m_surf == surf && d->good()) {
-                kde = Xcsd::frameAsk(true, d->m_mostRecentlyRequested);
+                r.kde    = d.get();
+                r.kdeAsk = Xcsd::frameAsk(true, d->m_mostRecentlyRequested);
                 break;
             }
         }
     }
-    return Xcsd::drawsOwnFrame(xdg, kde);
+    return r;
+}
+
+// Tell each decoration object the mode that matches the bar (frameModeReply).
+// An xdg-decoration configure takes effect with the next xdg_surface configure.
+static void answerFrameRequests(const SFrameRequests& r, const SP<CXDGToplevelResource>& toplevel, bool loaded) {
+    const bool own = r.ownFrame();
+    if (r.xdg)
+        if (const auto mode = Xcsd::frameModeReply(true, own, loaded, r.xdg->mostRecentlySent))
+            if (const auto& res = r.xdg->*get(XcsdPrivate::XdgDecorationResource{}); res && res->resource()) {
+                res->sendConfigure(static_cast<zxdgToplevelDecorationV1Mode>(*mode));
+                r.xdg->mostRecentlySent = *mode;
+                if (const auto owner = toplevel->m_owner.lock())
+                    owner->scheduleConfigure();
+            }
+    if (r.kde)
+        if (const auto mode = Xcsd::frameModeReply(true, own, loaded, r.kde->m_mostRecentlySent))
+            if (const auto& res = r.kde->*get(XcsdPrivate::KdeDecorationResource{}); res && res->resource()) {
+                res->sendMode(*mode);
+                r.kde->m_mostRecentlySent = *mode;
+            }
+}
+
+// Judge the window's frame, tell it the matching mode, tag it.
+static void syncFrame(const PHLWINDOW& w, const SP<CXDGToplevelResource>& toplevel) {
+    const auto r = frameRequests(w, toplevel);
+    answerFrameRequests(r, toplevel, true);
+    setTag(w, r.ownFrame(), WAYLAND_TAG);
 }
 
 // Hyprland tells each toplevel it supports fullscreen and maximize, not
@@ -816,7 +867,7 @@ static void trackWayland(const PHLWINDOW& w, bool reconfigure) {
             const auto w = ref.lock();
             const auto t = tl.lock();
             if (w && t)
-                setTag(w, waylandDrawsOwnFrame(w, t), WAYLAND_TAG);
+                syncFrame(w, t);
         } catch (...) {}
     });
     e.state = toplevel->m_events.stateChanged.listen([ref, tl] {
@@ -830,7 +881,7 @@ static void trackWayland(const PHLWINDOW& w, bool reconfigure) {
     // A new toplevel has no decoration object yet (clients create it after
     // the toplevel), so it is judged on its commits; the first comes before map.
     if (XcsdCompat::mapped(w))
-        setTag(w, waylandDrawsOwnFrame(w, toplevel), WAYLAND_TAG);
+        syncFrame(w, toplevel);
 }
 #endif
 
@@ -872,9 +923,12 @@ static void clearTags() {
         else {
             setTag(w, false, WAYLAND_TAG);
 #ifdef XCSD_HYPRLAND_057
-            // Nothing answers minimize any more: say so, or the button would stay.
-            if (const auto toplevel = xdgToplevel(w))
+            // Back to Hyprland's answers: no minimize, server-side frames (the
+            // bar returns with the tag gone).
+            if (const auto toplevel = xdgToplevel(w)) {
+                answerFrameRequests(frameRequests(w, toplevel), toplevel, false);
                 advertiseMinimize(toplevel, false, true);
+            }
 #endif
         }
     }

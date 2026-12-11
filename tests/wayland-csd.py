@@ -11,7 +11,8 @@ XCSD_WAYLAND_LOG_DIR copies private nested/fixture logs before cleanup.
 
 No screenshots, host input, hyprpm, host settings or theme changes. The
 only host mutation is the harness's temporary rule hiding its nested output.
-Effective hyprbars:no_bar is checked, not rendered pixels. GTK coordinates
+The no_bar rule registered for each tag is checked, not the drawn bar;
+the Hyprbar decoration being attached is checked separately. GTK coordinates
 come from the mapped widget tree, corrected by xdg window geometry; Chrome's
 controls use its default Linux frame geometry, with protocol-request evidence
 required to distinguish a missed button from a compositor failure.
@@ -303,13 +304,19 @@ def run_toolkit(nested, pointer, events, mode, fixtures):
         decorations = json.loads(nested.ctl('-j', 'decorations', 'address:' + fixture.address))
         check(any(d['decorationName'] == 'Hyprbar' for d in decorations), mode + ': real Hyprbar decoration attached')
         check(bar_hidden == expected_tag,
-              mode + ': effective Omarchy bar rule ' + ('hidden' if expected_tag else 'enabled'), evidence)
+              mode + ': config gives the tag a no_bar rule=' + str(expected_tag) + ' (rule check, not the drawn bar)', evidence)
         check('omarchy-titlebar' in tags(c) and c['floating'], mode + ': floating titlebar rule applies', c)
         protocol = fixture.protocol()
         modes = re.findall(r'(?:zxdg_toplevel_decoration_v1|org_kde_kwin_server_decoration)[#@]\d+\.request_mode\((\d+)\)', protocol)
         # xdg uses set_mode, KDE uses request_mode. Keep evidence readable.
         modes += re.findall(r'zxdg_toplevel_decoration_v1[#@]\d+\.set_mode\((\d+)\)', protocol)
         print('INFO ' + mode + ': decoration mode requests=' + repr(modes), flush=True)
+        # The last mode the window was told must match its bar: client-side
+        # with the bar hidden, server-side with it (1 client, 2 server).
+        told = re.findall(r'(?:zxdg_toplevel_decoration_v1[#@]\d+\.configure|org_kde_kwin_server_decoration[#@]\d+\.mode)\((\d+)\)', protocol)
+        if told:
+            check(told[-1] == ('1' if expected_tag else '2'), mode + ': last decoration mode told matches the bar', told)
+            check(len(told) <= 6, mode + ': decoration mode settles (no tug of war)', told)
         if mode.startswith('gtk'):
             report = fixture.command('controls', event='controls')
             print('INFO ' + mode + ': controls=' + json.dumps(report), flush=True)

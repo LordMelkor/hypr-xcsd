@@ -79,6 +79,19 @@ constexpr bool drawsOwnFrame(FrameAsk xdg, FrameAsk kde) {
     return true;
 }
 
+// The mode a window's decoration object should have been told, so that what it
+// draws matches whether the server bar is hidden. Hyprland answers "server" to
+// every request, and a conforming client then draws no frame: with the bar
+// hidden it would have none. So a window judged to draw its own frame is told
+// "client" while the plugin is loaded, and "server" (Hyprland's answer) again
+// otherwise. nullopt: no object, or it already has that mode.
+constexpr std::optional<uint32_t> frameModeReply(bool present, bool ownFrame, bool loaded, uint32_t sentMode) {
+    const uint32_t want = ownFrame && loaded ? 1 : 2;
+    if (!present || sentMode == want)
+        return std::nullopt;
+    return want;
+}
+
 // A Wayland app's own maximize request, as an EWMH _NET_WM_STATE action for
 // requestedMaximized: always a toggle (2). Hyprland never reports maximized to
 // Wayland apps and sends them tiled states, so toolkits guess their own state
