@@ -54,15 +54,6 @@ namespace XcsdCompat {
     inline PHLWORKSPACE workspace(const PHLWINDOW& w) {
         return w->m_workspace;
     }
-    // _NET_WM_PING (Hyprland answers at once for apps without it); pong is
-    // emitted for the latest ping only.
-    inline void ping(const PHLWINDOW& w) {
-        w->backend().ping();
-    }
-    template <typename F>
-    inline CHyprSignalListener listenPong(const PHLWINDOW& w, F&& fn) {
-        return w->backend().m_events.pong.listen(std::forward<F>(fn));
-    }
     inline void reportHidden(const PHLWINDOW& w, bool hidden) {
         if (w->backend().isX11())
             w->backend().setMinimized(hidden);
@@ -109,11 +100,6 @@ namespace XcsdCompat {
         return false;
     }
     inline PHLWORKSPACE workspace(const PHLWINDOW&) {
-        return nullptr;
-    }
-    inline void ping(const PHLWINDOW&) {}
-    template <typename F>
-    inline CHyprSignalListener listenPong(const PHLWINDOW&, F&&) {
         return nullptr;
     }
     inline void reportHidden(const PHLWINDOW& w, bool hidden) {

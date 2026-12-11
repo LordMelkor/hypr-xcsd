@@ -84,6 +84,18 @@ namespace XcsdPrivate {
         }
     };
     template struct Access<&CXWM::getConnection>;
+#ifdef XCSD_HYPRLAND_057
+    // The same for CXWM::windowForXID, to read a window's WM_PROTOCOLS.
+    using WindowForXIDFn = SP<CXWaylandSurface> (CXWM::*)(xcb_window_t);
+    WindowForXIDFn windowForXIDPtr();
+    template <WindowForXIDFn P>
+    struct AccessSurface {
+        friend WindowForXIDFn windowForXIDPtr() {
+            return P;
+        }
+    };
+    template struct AccessSurface<&CXWM::windowForXID>;
+#endif
 }
 
 static xcb_connection_t* xwmConnection(CXWM* wm) {
@@ -218,12 +230,12 @@ struct SIconicWindow {
     PHLWINDOWREF        window;
     Xcsd::Iconic        state = Xcsd::Iconic::None;
     wl_event_source*    timer  = nullptr; // Pending: grace; Hiding/Bouncing: pong, ack timeout
-    CHyprSignalListener pong;
-    bool                ponged = false;   // the answer arrived (handled from the timer)
+    uint32_t            pingSeq = 0;      // Hiding/Bouncing: the ping whose answer is awaited
+    bool                ponged  = false;  // the answer arrived (handled from the timer)
 };
 static std::list<SIconicWindow> g_iconic;
 static CHyprSignalListener      g_moveListener, g_activeListener, g_closeListener, g_specialListener;
-static bool                     g_pinging = false;
+static uint32_t                 g_pingSeq = 0;
 
 // ICCCM WM_STATE plus _NET_WM_STATE_HIDDEN, as a WM reports a minimized window.
 static void reportIconic(const PHLWINDOW& w, bool iconic) {
@@ -239,6 +251,50 @@ static void reportIconic(const PHLWINDOW& w, bool iconic) {
 }
 
 static void stepIconic(SIconicWindow& e, Xcsd::IconicEvent event);
+static bool armIconicTimer(SIconicWindow& e, int64_t ms);
+
+// _NET_WM_PING sent only to the app. Hyprland's own ping can't be used: it is
+// sent with PropertyChangeMask, which the XWM itself selects on client windows,
+// so Hyprland receives its own ping and takes it as the pong; and it ignores
+// the real pong, which EWMH clients (Qt, GTK) send to the root window. With no
+// event mask the server delivers it only to the window's creator, and onPong
+// matches the answer here. False when the app doesn't take part in pings.
+static bool sendPing(const PHLWINDOW& w, uint32_t seq) {
+#ifdef XCSD_HYPRLAND_057
+    const auto id = XcsdCompat::x11id(w);
+    if (!id || !g_pXWayland || !g_pXWayland->m_wm)
+        return false;
+    const auto xs = (g_pXWayland->m_wm.get()->*XcsdPrivate::windowForXIDPtr())(*id);
+    if (!xs || std::ranges::find(xs->m_protocols, HYPRATOMS["_NET_WM_PING"]) == xs->m_protocols.end())
+        return false;
+    xcb_client_message_event_t ev = {};
+    ev.response_type              = XCB_CLIENT_MESSAGE;
+    ev.format                     = 32;
+    ev.window                     = *id;
+    ev.type                       = HYPRATOMS["WM_PROTOCOLS"];
+    ev.data.data32[0]             = HYPRATOMS["_NET_WM_PING"];
+    ev.data.data32[1]             = seq;
+    ev.data.data32[2]             = *id;
+    auto* conn                    = xwmConnection(g_pXWayland->m_wm.get());
+    xcb_send_event(conn, 0, *id, XCB_EVENT_MASK_NO_EVENT, reinterpret_cast<const char*>(&ev));
+    xcb_flush(conn);
+    return true;
+#else
+    return false;
+#endif
+}
+
+// The app's answer (EWMH: sent to the root window, the ping's data unchanged).
+// Handled from the timer, as the other ways an answer is settled.
+static void onPong(xcb_window_t id, uint32_t seq) {
+    for (auto& e : g_iconic)
+        if (e.pingSeq && e.pingSeq == seq && XcsdCompat::x11id(e.window.lock()) == id) {
+            dbg("pong xid=0x%x", id);
+            e.pingSeq = 0;
+            e.ponged  = true;
+            armIconicTimer(e, 1);
+        }
+}
 
 static int onIconicTimer(void* data) {
     auto& e = *static_cast<SIconicWindow*>(data);
@@ -262,7 +318,6 @@ static bool armIconicTimer(SIconicWindow& e, int64_t ms) {
 static void dropIconic(std::list<SIconicWindow>::iterator it) {
     if (it->timer)
         wl_event_source_remove(it->timer);
-    it->pong.reset();
     g_iconic.erase(it);
 }
 
@@ -294,7 +349,7 @@ static void stepIconic(SIconicWindow& e, Xcsd::IconicEvent event) {
 
     e.state = step.next;
     if (step.next != Iconic::Hiding && step.next != Iconic::Bouncing)
-        e.pong.reset(); // only these wait for an answer
+        e.pingSeq = 0; // only these wait for an answer
     if (step.next == Iconic::None)
         dropIconic(std::ranges::find_if(g_iconic, [&](const auto& x) { return &x == &e; }));
     if (!w)
@@ -304,17 +359,15 @@ static void stepIconic(SIconicWindow& e, Xcsd::IconicEvent event) {
         case Xcsd::IconicReport::ClearRecord: XcsdCompat::reportHidden(w, false); break;
         case Xcsd::IconicReport::IconicAwaitAck: {
             reportIconic(w, true);
-            // A pong for a ping sent after the report means the app has read it.
-            // Handled from the timer: never drop a listener from inside its own call.
-            auto* rec  = &e;
-            e.ponged   = false;
-            e.pong     = XcsdCompat::listenPong(w, [rec] {
-                rec->ponged = true;
-                armIconicTimer(*rec, g_pinging ? Xcsd::ICONIFY_NO_PING_MS : 1);
-            });
-            g_pinging = true;
-            XcsdCompat::ping(w);
-            g_pinging = false;
+            // A pong for a ping sent after the report means the app has read it
+            // (onPong). An app without _NET_WM_PING gets a short fixed wait.
+            e.ponged  = false;
+            e.pingSeq = ++g_pingSeq ? g_pingSeq : ++g_pingSeq; // never 0
+            if (!sendPing(w, e.pingSeq)) {
+                e.pingSeq = 0;
+                e.ponged  = true;
+                armIconicTimer(e, Xcsd::ICONIFY_NO_PING_MS);
+            }
             break;
         }
         case Xcsd::IconicReport::Nothing: break;
@@ -567,6 +620,10 @@ static void hkClientMessage(void* thisptr, xcb_client_message_event_t* e) {
     } else if (e->type == HYPRATOMS["WM_CHANGE_STATE"]) {
         try {
             onChangeState(e);
+        } catch (...) {}
+    } else if (e->format == 32 && e->type == HYPRATOMS["WM_PROTOCOLS"] && e->data.data32[0] == HYPRATOMS["_NET_WM_PING"]) {
+        try {
+            onPong(e->data.data32[2], e->data.data32[1]);
         } catch (...) {}
     }
 }

@@ -5,7 +5,9 @@ WM_CHANGE_STATE IconicState (what XIconifyWindow sends) when it sees a button
 release. The plugin must announce that as Hyprland's minimize request (socket2
 "minimized>>ADDRESS,1", Lua window.minimize) only right after a click on the
 focused, x11-csd window, once per click, and report WM_STATE Iconic while the
-desktop keeps the window on a special workspace. The compositor's config must float
+desktop keeps the window on a special workspace. A refused iconify must still
+be answered iconic, then normal only after the fixture answers the plugin's
+_NET_WM_PING (Qt's minimize latch needs that round trip). The compositor's config must float
 the fixture:
 
   hl.window_rule({ name = "fixture-float", match = { title = "^xcsd min.*" }, float = true })
@@ -60,6 +62,7 @@ get_prop = api('XGetWindowProperty', integer, [ptr, ul, ul, C.c_long, C.c_long, 
                                                C.POINTER(integer), C.POINTER(ul), C.POINTER(ul), C.POINTER(ptr)])
 xfree = api('XFree', integer, [ptr])
 MOTIF, CHANGE_STATE, WM_STATE = atom('_MOTIF_WM_HINTS'), atom('WM_CHANGE_STATE'), atom('WM_STATE')
+PROTOCOLS, PING = atom('WM_PROTOCOLS'), atom('_NET_WM_PING')
 WITHDRAWN, NORMAL, ICONIC = 0, 1, 3
 
 
@@ -115,7 +118,9 @@ def make_window(title, no_decorations=True):
     if no_decorations:
         values = (ul * 5)(2, 0, 0, 0, 0)
         change(d, w, MOTIF, MOTIF, 32, 0, C.cast(values, ptr), 5)
-    select_input(d, w, (1 << 2) | (1 << 3))  # ButtonPress|ButtonRelease
+        protocols = (ul * 1)(PING)  # answers pings itself, like Qt and GTK
+        change(d, w, PROTOCOLS, 4, 32, 0, C.cast(protocols, ptr), 1)  # XA_ATOM
+    select_input(d, w, (1 << 2) | (1 << 3) | (1 << 22))  # ButtonPress|ButtonRelease|PropertyChange (pings use it)
     mapwin(d, w)
     sync()
     return w
@@ -163,6 +168,26 @@ def wait_click(w, title, n, what, timeout=60):
     raise AssertionError(f'no click for step {n}')
 
 
+def wait_ping(w, timeout=1.0):
+    end = time.time() + timeout
+    e = Event()
+    while time.time() < end:
+        while pending(d):
+            next_event(d, C.byref(e))
+            m = e.xclient
+            if e.type == 33 and m.window == w and m.message_type == PROTOCOLS and m.data[0] == PING:
+                return e
+        time.sleep(.005)
+    raise AssertionError('no _NET_WM_PING after the iconic report')
+
+
+def pong(e):
+    # EWMH: the client sends the ping back to the root window, as Qt and GTK do.
+    e.xclient.window = root
+    send_event(d, root, 0, 0x180000, C.byref(e))
+    sync()
+
+
 def wm_state(w):
     t, f, n, after = ul(), integer(), ul(), ul()
     data = ptr()
@@ -197,9 +222,22 @@ try:
     wait_client(O, lambda c: 'x11-csd' not in c['tags'], 'decorated second window')
     minimized_events()
 
+    # A refused iconify on the focused window: no minimize, but the app is
+    # told iconic and then normal (Qt ignores minimize until it sees both),
+    # and normal waits for its answer to a ping sent after the iconic report.
+    ctl('dispatch', 'hl.dsp.focus({ window = "address:%s" })' % addr)
+    wait_client(T, lambda c: c['focusHistoryID'] == 0, 'fixture focused')
     iconify(win)
+    ping = wait_ping(win)
+    assert wm_state(win) == ICONIC, ('iconic is reported before the ping', wm_state(win))
+    time.sleep(.8)
+    assert wm_state(win) == ICONIC, ('normal waits for the answer', wm_state(win))
+    pong(ping)
+    answered = time.time()
+    wait_wm_state(win, NORMAL, 'normal after the answer')
+    assert time.time() - answered < .5, ('normal follows the answer, not the 2 s timeout', time.time() - answered)
     expect_events(addr, 0, 'iconify with no click is ignored')
-    results.append('no click: ignored')
+    results.append('no click: ignored; told iconic, then normal once it answered the ping')
 
     wait_click(win, T, 1, 'click, then iconify twice')
     iconify(win)
