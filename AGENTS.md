@@ -2,17 +2,20 @@
 
 ## User intent
 
-Provide a general, efficient fix for X11/XWayland apps that draw their own
-window controls: native titlebar drag and edge/corner resize, with no duplicate
-Omarchy titlebar. Preserve the desktop's existing native drag behavior and
-integration. Keep maintenance conventional through hyprpm and document changes
-and update/refresh risks in the user's private customization log.
+Provide a general, efficient fix for X11/XWayland and native Wayland apps that
+draw their own window controls: working native controls and no duplicate Omarchy
+titlebar, while windows that ask the desktop for decorations keep Omarchy's bar.
+Preserve the desktop's existing native drag behavior and integration. Keep
+maintenance conventional through hyprpm and document changes and update/refresh
+risks in the user's private customization log.
 
 ## Invariants
 
 - Decide from protocol requests/capabilities, never an app-name allowlist.
-- Keep scope to eligible managed XWayland windows; preserve unrelated Wayland
-  behavior, focus, workspace, layout and window geometry.
+- Keep scope to eligible managed XWayland and native Wayland windows per their
+  protocol requests; keep windows that ask for server-side decorations on
+  Omarchy's bar, and preserve unrelated Wayland behavior, focus, workspace,
+  layout and window geometry.
 - Hyprland owns interactive drag state and release/cancel handling. Avoid a
   second polling drag loop or persistent drag model.
 - hyprpm owns plugin registration, ABI-matched building and loading. Do not

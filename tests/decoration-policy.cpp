@@ -43,6 +43,33 @@ int main() {
     assert(!requestsIconify(32, 0));  // WithdrawnState: unmap, not minimize
     assert(!requestsIconify(8, 3));   // malformed message
 
+    using Xcsd::honoursMinimize;
+    assert(honoursMinimize(true, true, false));
+    assert(!honoursMinimize(false, true, false)); // the app minimized itself
+    assert(!honoursMinimize(true, false, false)); // e.g. a game minimizing on focus loss
+    assert(!honoursMinimize(true, true, true));   // the press started a title-bar drag
+
+    // Who draws a Wayland window's frame, from what it asked each protocol.
+    using Xcsd::FrameAsk, Xcsd::frameAsk, Xcsd::drawsOwnFrame;
+    assert(frameAsk(false, 1) == FrameAsk::Absent);
+    assert(frameAsk(true, 0) == FrameAsk::Unset);  // object, no request (or KDE "none")
+    assert(frameAsk(true, 1) == FrameAsk::Client);
+    assert(frameAsk(true, 2) == FrameAsk::Server);
+    assert(frameAsk(true, 7) == FrameAsk::Unset);
+    assert(!drawsOwnFrame(FrameAsk::Server, FrameAsk::Client)); // xdg-decoration decides when both exist
+    assert(drawsOwnFrame(FrameAsk::Client, FrameAsk::Server));
+    assert(!drawsOwnFrame(FrameAsk::Absent, FrameAsk::Unset));
+    assert(drawsOwnFrame(FrameAsk::Absent, FrameAsk::Absent));  // GTK4/libadwaita
+    assert(drawsOwnFrame(FrameAsk::Absent, FrameAsk::Client));  // GTK3 header bar
+    assert(!drawsOwnFrame(FrameAsk::Absent, FrameAsk::Server)); // GTK3 plain window
+    assert(drawsOwnFrame(FrameAsk::Client, FrameAsk::Absent));  // Chromium's own frame
+    assert(!drawsOwnFrame(FrameAsk::Server, FrameAsk::Absent)); // Qt, terminals, Chromium's system title bar
+    assert(!drawsOwnFrame(FrameAsk::Unset, FrameAsk::Absent));  // left to the compositor: server
+
+    // A Wayland app's maximize request (set or unset alike) flips.
+    assert(requestedMaximized(Xcsd::XDG_MAXIMIZE_ACTION, true, false) == true);
+    assert(requestedMaximized(Xcsd::XDG_MAXIMIZE_ACTION, true, true) == false);
+
     // The minimized-report machine: every state against every event.
     using Xcsd::Iconic, Xcsd::IconicEvent, Xcsd::IconicReport, Xcsd::IconicStep, Xcsd::iconicStep;
     using enum IconicEvent;

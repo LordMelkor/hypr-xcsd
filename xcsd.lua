@@ -10,20 +10,17 @@ end)
 -- skips the rest of this file.
 if hl.plugin and hl.plugin.hyprbars then
   hl.window_rule({ name = "hypr-xcsd-no-titlebar", match = { tag = "x11-csd" }, ["hyprbars:no_bar"] = true })
+  -- Native Wayland windows that draw their own frame get no bar either; windows
+  -- that request server-side decorations keep Omarchy's bar.
+  hl.window_rule({ name = "hypr-xcsd-wayland-no-titlebar", match = { tag = "wayland-csd" }, ["hyprbars:no_bar"] = true })
 end
 
--- hypr-xcsd announces an x11-csd window's own minimize button as Hyprland's
--- window.minimize request; minimize it to the dock as Super + M does.
--- Hyprland's other minimize requests (a taskbar's, through foreign-toplevel)
--- for these windows go to the dock too; other windows are left alone.
-local function xcsd_tagged(window)
-  for _, t in ipairs(window.tags or {}) do
-    if t == "x11-csd" or t == "x11-csd*" then return true end
-  end
-  return false
-end
+-- hypr-xcsd announces a clicked minimize button (x11-csd or native Wayland)
+-- as Hyprland's window.minimize request; route every mapped window's minimize
+-- request (X11 and Wayland, any tag, including taskbar foreign-toplevel
+-- requests) to the dock as Super + M does.
 local ok, err = pcall(hl.on, "window.minimize", function(window, minimized)
-  if minimized and window and window.xwayland and window.mapped and xcsd_tagged(window) then
+  if minimized and window and window.mapped then
     -- If an Omarchy update drops the script, say so instead of doing nothing.
     hl.exec_cmd("if command -v omarchy-hyprland-window-minimize >/dev/null; then omarchy-hyprland-window-minimize " ..
       window.address .. "; else notify-send -u critical hypr-xcsd 'omarchy-hyprland-window-minimize is missing: see window.minimize in xcsd.lua'; fi")
