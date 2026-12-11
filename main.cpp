@@ -337,7 +337,7 @@ static void stepIconic(SIconicWindow& e, Xcsd::IconicEvent event) {
     if (step.next == Iconic::Pending && (prev != Iconic::Pending || event == Xcsd::IconicEvent::Request))
         ok = armIconicTimer(e, Xcsd::ICONIFY_HIDE_GRACE_MS); // a new click restarts the grace
     else if (step.report == Xcsd::IconicReport::IconicAwaitAck)
-        ok = armIconicTimer(e, step.next == Iconic::Bouncing ? Xcsd::ICONIFY_ACK_TIMEOUT_MS : 0);
+        ok = armIconicTimer(e, Xcsd::ICONIFY_ACK_TIMEOUT_MS); // a hung app's answer times out
     else if (step.next == Iconic::Bouncing && prev == Iconic::Hiding) // restored before it answered
         ok = armIconicTimer(e, e.ponged ? 1 : Xcsd::ICONIFY_ACK_TIMEOUT_MS);
     else if (step.next == Iconic::Reported && prev != Iconic::Reported)
