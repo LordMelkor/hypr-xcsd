@@ -3,6 +3,12 @@
 hl.permission({ binary = "/usr/bin/hyprpm", type = "plugin", mode = "allow" })
 hl.on("hyprland.start", function()
   hl.exec_cmd('hyprpm reload; "$HOME/.local/bin/hypr-xcsd-check" --notify')
+  -- Windows that draw their own frame lose Omarchy's bar (below), so they need
+  -- their own buttons. Omarchy sets GTK's layout to ":" (none) at first run
+  -- because its bar sits over GTK header bars; set it here, at every login, so
+  -- this file alone carries the whole customization across updates and
+  -- reinstalls. Removing this file: run the same command with ':'.
+  hl.exec_cmd("gsettings set org.gnome.desktop.wm.preferences button-layout ':minimize,maximize,close'")
 end)
 
 -- Hide Omarchy's duplicate titlebar for windows detected by hypr-xcsd. Without
