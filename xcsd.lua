@@ -5,8 +5,12 @@ hl.on("hyprland.start", function()
   hl.exec_cmd('hyprpm reload; "$HOME/.local/bin/hypr-xcsd-check" --notify')
 end)
 
--- Hide Omarchy's duplicate titlebar for windows detected by hypr-xcsd.
-hl.window_rule({ name = "hypr-xcsd-no-titlebar", match = { tag = "x11-csd" }, ["hyprbars:no_bar"] = true })
+-- Hide Omarchy's duplicate titlebar for windows detected by hypr-xcsd. Without
+-- hyprbars there is no titlebar, and the rule's field would be an error that
+-- skips the rest of this file.
+if hl.plugin and hl.plugin.hyprbars then
+  hl.window_rule({ name = "hypr-xcsd-no-titlebar", match = { tag = "x11-csd" }, ["hyprbars:no_bar"] = true })
+end
 
 -- hypr-xcsd announces an x11-csd window's own minimize button as Hyprland's
 -- window.minimize request; minimize it to the dock as Super + M does.
