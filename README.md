@@ -8,7 +8,7 @@ On Omarchy's floating workspaces these apps also get a second, server-side title
 
 It works from the X11 protocol alone: there's no list of app names. Native Wayland apps, and X11 windows that send neither the request nor the hint, are untouched. Tiled X11 windows that send the request get Hyprland's normal tiled move and resize.
 
-Tested on Hyprland 0.56.2. Also builds against 0.57.2 (Hyprland reorganised its window code in 0.57; `compat.hpp` covers both), but hasn't been run on 0.57 yet. Requires a Lua Hyprland config (`hyprland.lua`): the plugin registers a Lua function and refuses to load under a legacy `hyprland.conf`.
+Tested on Hyprland 0.56.2 and 0.57.2 (Hyprland reorganised its window code in 0.57; `compat.hpp` covers both). The minimize button needs 0.57 and has been tested only in a nested 0.57.2 compositor. Requires a Lua Hyprland config (`hyprland.lua`): the plugin registers a Lua function and refuses to load under a legacy `hyprland.conf`.
 
 ## Install
 
@@ -37,7 +37,8 @@ end
 `xcsd.lua`:
 - lets hyprpm load plugins,
 - runs `hyprpm reload` at login,
-- adds the `x11-csd` → `hyprbars:no_bar` window rule.
+- adds the `x11-csd` → `hyprbars:no_bar` window rule,
+- minimizes an `x11-csd` window to the dock (`omarchy-hyprland-window-minimize`, as Super + M) when hypr-xcsd announces its own minimize button.
 
 It also calls the health check `hypr-xcsd-check`. Install it with `install -m 755 scripts/hypr-xcsd-check ~/.local/bin/`. It's optional: without it, delete that part of the line in `xcsd.lua`. The update hook below skips it when it isn't installed.
 
@@ -66,6 +67,7 @@ hyprpm details worth knowing (as of hyprpm 0.56.2):
 - **Starting a drag:** only while a mouse button is held. A drag never replaces one already in progress. Releasing the button ends it, as with any Hyprland drag. Hyprland keeps that release to end the drag, so it's forwarded to the app afterwards; otherwise the app would think the button is still held and ignore its next press. It is never sent at the start, because GTK cancels a move when it sees its button's release. Like Super + drag, the drag doesn't take pointer focus from the window. A cancel request only stops a drag started by the same window.
 - **Keyboard move and resize:** EWMH directions 9 and 10 are ignored.
 - **Maximize button:** Omarchy blocks maximize requests from every app (`suppress_event = "maximize"`) and puts a maximize button in its own title bar instead. On `x11-csd` windows that bar is hidden, so hypr-xcsd honours the app's own request (`_NET_WM_STATE` maximized) when that rule applies, but only within a second of a pointer click on that window, and once per click. A maximize an app makes on its own, such as restoring its last state, stays blocked, and so does one made before the window appears. Hyprland never tells X11 apps they're maximized; hypr-xcsd does for `x11-csd` windows, whoever maximized them, so the app's button can switch to restore. For apps that ignore that and ask to maximize every time, a request to maximize an already maximized window restores it; a request to unmaximize only ever restores. Not covered: an app's own keyboard shortcut for maximize, a Maximize item in its popup menu (a separate window), and touch taps. Windows without the rule are left to Hyprland.
+- **Minimize button:** Hyprland drops X11 minimize requests (ICCCM `WM_CHANGE_STATE` with `IconicState`, what every toolkit's iconify sends), and on `x11-csd` windows Omarchy's minimize button is hidden with the bar. hypr-xcsd announces such a request as Hyprland's own minimize request (socket2 `minimized>>ADDRESS,1` and Lua `hl.on("window.minimize")`, as for a foreign-toplevel client), but only within a second of a pointer click on that window while it has focus, and once per click. That keeps out iconifies an app makes on its own, such as a fullscreen game minimizing when it loses focus. What minimizing does is up to the config: the Omarchy fragment sends it to the dock. Restoring is the dock's job. While the window waits on a special workspace that isn't shown, the app is told it is iconic (`WM_STATE` and `_NET_WM_STATE_HIDDEN`), and normal again when it is shown, moved, focused, unmapped or untagged, or the plugin unloads; when the app hasn't yet answered a `_NET_WM_PING` sent after the iconic report, normal waits for that answer (at most two seconds). A request that doesn't end hidden (refused by the click check, or not hidden by the desktop within two seconds, for example with the dock off) is answered with iconic, then normal once the app has answered a `_NET_WM_PING` sent after it. Toolkits such as Qt mark themselves minimized when they ask and ignore every later minimize until they see that round trip; without it their button would stop working. If the plugin unloads (or a reload fails) before that answer is complete, it leaves a `_HYPR_XCSD_MINIMIZE_UNFINISHED` property on the window, and the next load finishes the answer (as `hyprpm reload` and `hyprpm update` do). Not covered: an app's own keyboard shortcut for minimize, a Minimize item in its popup menu, and touch taps (these are refused as above, so the button keeps working). `WithdrawnState`, `NormalState` and `_NET_WM_STATE_HIDDEN` are left to Hyprland. Needs Hyprland 0.57 or later (0.56 has no minimize event).
 - **The `x11-csd` tag** mirrors only a valid, explicit Motif "no decorations" hint. If the hint is absent, deleted, malformed or asks for decorations, Omarchy's bar comes back. Sending a move request doesn't change the decision. Windows are checked before they first appear, and windows already open are checked when the plugin loads. Unloading the plugin removes the tags.
 
 Lua integrations can query `hl.plugin.xcsd.override_redirect(window.address)`
@@ -88,6 +90,7 @@ make test    # policy, maintenance and hook-symbol checks; no compositor needed
 - **Omarchy's keep-below-bar module:** `make test KEEP_BELOW_BAR=~/.config/hypr/keep-below-bar.lua` also checks it.
 - **Live X11 test:** `tests/x11-decoration.py` runs against a real Xwayland. It requires `XCSD_DISPOSABLE=1` and must only be pointed at a throwaway nested Hyprland, never your desktop session.
 - **Live maximize test:** `tests/x11-maximize.py` has the same requirements, plus the window rules in its docstring and real pointer clicks in the nested compositor (for example from a virtual pointer bound to it). It writes each step that needs a click to `$XCSD_STATUS`.
+- **Live minimize test:** `tests/x11-minimize.py` works the same way and watches Hyprland's event socket for the minimize request. With `XCSD_EXPECT_DOCK=1` it also checks that the config's `window.minimize` handler moved the window to `special:minimized`.
 - **Testing local changes through hyprpm:** register your checkout with `hyprpm add "file://$PWD"`. hyprpm builds committed source only, so commit before running `hyprpm update`.
 - **Contributor guardrails:** `AGENTS.md`.
 

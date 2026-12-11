@@ -17,6 +17,14 @@
 // x11-csd windows are told when they are maximized (Hyprland never reports
 // it to X11 apps), so their own button can show and request restore.
 //
+// Likewise an x11-csd window's own minimize button (ICCCM WM_CHANGE_STATE
+// IconicState), which Hyprland drops, is announced as Hyprland's standard
+// minimize request (socket2 "minimized", Lua window.minimize) when it follows
+// a click on the focused window. The desktop's config decides what minimizing
+// does; xcsd.lua routes it to Omarchy's minimize-to-dock. While the window
+// then waits on a special workspace the app is told it is iconic, so toolkits
+// that latch their own minimize (Qt) can minimize again after a restore.
+//
 // Drag state lives in Hyprland's drag controller. The plugin-owned x11-csd
 // tag mirrors explicit Motif no-decoration hints, never move/resize capability.
 // A cancellable Wayland idle source drains X events after the load sweep.
@@ -29,6 +37,7 @@
 
 #include <hyprland/src/xwayland/XWayland.hpp>
 #include <hyprland/src/desktop/state/WindowState.hpp>
+#include <hyprland/src/desktop/state/FocusState.hpp>
 // Hyprland 0.57 moved Window.hpp into view/window/ and split CWindow into a
 // backend, metadata and presentation (see compat.hpp).
 #if __has_include(<hyprland/src/desktop/view/window/Window.hpp>)
@@ -37,6 +46,7 @@
 #include <hyprland/src/desktop/view/window/WindowPresentation.hpp>
 #include <hyprland/src/desktop/view/window/WindowMetadata.hpp>
 #include <hyprland/src/desktop/view/window/WindowFullscreenPolicy.hpp>
+#include <hyprland/src/ipc/s2/S2.hpp>
 #else
 #include <hyprland/src/desktop/view/Window.hpp>
 #endif
@@ -52,6 +62,7 @@
 #include <hyprland/src/event/EventBus.hpp>
 
 #include <chrono>
+#include <list>
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
@@ -73,6 +84,18 @@ namespace XcsdPrivate {
         }
     };
     template struct Access<&CXWM::getConnection>;
+#ifdef XCSD_HYPRLAND_057
+    // The same for CXWM::windowForXID, to read a window's WM_PROTOCOLS.
+    using WindowForXIDFn = SP<CXWaylandSurface> (CXWM::*)(xcb_window_t);
+    WindowForXIDFn windowForXIDPtr();
+    template <WindowForXIDFn P>
+    struct AccessSurface {
+        friend WindowForXIDFn windowForXIDPtr() {
+            return P;
+        }
+    };
+    template struct AccessSurface<&CXWM::windowForXID>;
+#endif
 }
 
 static xcb_connection_t* xwmConnection(CXWM* wm) {
@@ -133,6 +156,8 @@ static void syncReportedMaximize(const PHLWINDOW& w) {
     XcsdCompat::reportMaximized(w, maximized);
 }
 
+static void stepIconic(const PHLWINDOW& w, Xcsd::IconicEvent event);
+
 // Static tag (survives rule re-evaluation), same effect as `hl.dsp.window.tag`.
 static void setTag(const PHLWINDOW& w, bool on) {
     if (hasTag(w) == on)
@@ -140,6 +165,8 @@ static void setTag(const PHLWINDOW& w, bool on) {
     dbg("tag %s %s mapped=%d", on ? "+" : "-", XcsdCompat::title(w).c_str(), (int)XcsdCompat::mapped(w));
     w->m_ruleApplicator->m_tagKeeper.applyTag(std::string(on ? "+" : "-") + TAG);
     syncReportedMaximize(w);
+    if (!on)
+        stepIconic(w, Xcsd::IconicEvent::Untagged);
     if (XcsdCompat::mapped(w)) {
         // Visible windows already update decorations and notify plugins here.
         w->m_ruleApplicator->propertiesChanged(Desktop::Rule::RULE_PROP_TAG);
@@ -189,10 +216,240 @@ static CHyprSignalListener g_buttonListener;
 // The click that arms the maximize gate: the surface a press went to, and the
 // time of that press or of its release on the same surface (apps act on
 // either). Only a press arms, so a release can't re-arm a click a request
-// already consumed. Only the maximize gate reads it.
+// already consumed. Only the maximize and minimize gates read it.
 static WP<CWLSurfaceResource>                 g_clickSurface;
 static std::chrono::steady_clock::time_point g_clickTime;
 static CHyprSignalListener                   g_fullscreenListener;
+
+// Per window whose minimize the plugin answers: Xcsd::Iconic (table in
+// decoration-policy.hpp). Owned here; driven by the iconify gate, workspace
+// moves, focus, a special workspace being shown, unmap, untagging, unload, and
+// this record's own timer (grace or ack timeout) and pong. std::list: timer
+// and pong callbacks hold a pointer to their record.
+struct SIconicWindow {
+    PHLWINDOWREF        window;
+    Xcsd::Iconic        state = Xcsd::Iconic::None;
+    wl_event_source*    timer  = nullptr; // Pending: grace; Hiding/Bouncing: pong, ack timeout
+    uint32_t            pingSeq = 0;      // Hiding/Bouncing: the ping whose answer is awaited
+    bool                ponged  = false;  // the answer arrived (handled from the timer)
+};
+static std::list<SIconicWindow> g_iconic;
+static CHyprSignalListener      g_moveListener, g_activeListener, g_closeListener, g_specialListener;
+static uint32_t                 g_pingSeq = 0;
+
+// ICCCM WM_STATE plus _NET_WM_STATE_HIDDEN, as a WM reports a minimized window.
+static void reportIconic(const PHLWINDOW& w, bool iconic) {
+    const auto id = XcsdCompat::x11id(w);
+    if (!id || !g_pXWayland || !g_pXWayland->m_wm)
+        return;
+    dbg("report %s xid=0x%x", iconic ? "iconic" : "normal", *id);
+    XcsdCompat::reportHidden(w, iconic);
+    auto*          conn     = xwmConnection(g_pXWayland->m_wm.get());
+    const uint32_t state[2] = {iconic ? Xcsd::ICCCM_ICONIC_STATE : 1U /* NormalState */, XCB_WINDOW_NONE};
+    xcb_change_property(conn, XCB_PROP_MODE_REPLACE, *id, HYPRATOMS["WM_STATE"], HYPRATOMS["WM_STATE"], 32, 2, state);
+    xcb_flush(conn);
+}
+
+static void stepIconic(SIconicWindow& e, Xcsd::IconicEvent event);
+static bool armIconicTimer(SIconicWindow& e, int64_t ms);
+
+// _NET_WM_PING sent only to the app. Hyprland's own ping can't be used: it is
+// sent with PropertyChangeMask, which the XWM itself selects on client windows,
+// so Hyprland receives its own ping and takes it as the pong; and it ignores
+// the real pong, which EWMH clients (Qt, GTK) send to the root window. With no
+// event mask the server delivers it only to the window's creator, and onPong
+// matches the answer here. False when the app doesn't take part in pings.
+static bool sendPing(const PHLWINDOW& w, uint32_t seq) {
+#ifdef XCSD_HYPRLAND_057
+    const auto id = XcsdCompat::x11id(w);
+    if (!id || !g_pXWayland || !g_pXWayland->m_wm)
+        return false;
+    const auto xs = (g_pXWayland->m_wm.get()->*XcsdPrivate::windowForXIDPtr())(*id);
+    if (!xs || std::ranges::find(xs->m_protocols, HYPRATOMS["_NET_WM_PING"]) == xs->m_protocols.end())
+        return false;
+    xcb_client_message_event_t ev = {};
+    ev.response_type              = XCB_CLIENT_MESSAGE;
+    ev.format                     = 32;
+    ev.window                     = *id;
+    ev.type                       = HYPRATOMS["WM_PROTOCOLS"];
+    ev.data.data32[0]             = HYPRATOMS["_NET_WM_PING"];
+    ev.data.data32[1]             = seq;
+    ev.data.data32[2]             = *id;
+    auto* conn                    = xwmConnection(g_pXWayland->m_wm.get());
+    xcb_send_event(conn, 0, *id, XCB_EVENT_MASK_NO_EVENT, reinterpret_cast<const char*>(&ev));
+    xcb_flush(conn);
+    return true;
+#else
+    return false;
+#endif
+}
+
+// The app's answer (EWMH: sent to the root window, the ping's data unchanged).
+// Handled from the timer, as the other ways an answer is settled.
+static void onPong(xcb_window_t id, uint32_t seq) {
+    for (auto& e : g_iconic)
+        if (e.pingSeq && e.pingSeq == seq && XcsdCompat::x11id(e.window.lock()) == id) {
+            dbg("pong xid=0x%x", id);
+            e.pingSeq = 0;
+            e.ponged  = true;
+            armIconicTimer(e, 1);
+        }
+}
+
+static int onIconicTimer(void* data) {
+    auto& e = *static_cast<SIconicWindow*>(data);
+    try {
+        if (e.state == Xcsd::Iconic::Pending)
+            stepIconic(e, Xcsd::IconicEvent::GraceExpired);
+        else if (e.state == Xcsd::Iconic::Hiding || e.state == Xcsd::Iconic::Bouncing)
+            stepIconic(e, Xcsd::IconicEvent::Acked); // pong, no ping support, or timeout
+    } catch (...) {}
+    return 0;
+}
+
+// ms 0 creates the timer without arming it.
+static bool armIconicTimer(SIconicWindow& e, int64_t ms) {
+    if (!e.timer)
+        e.timer = wl_event_loop_add_timer(g_pCompositor->m_wlEventLoop, onIconicTimer, &e);
+    return e.timer && wl_event_source_timer_update(e.timer, (int)ms) == 0;
+}
+
+// Removes the record and everything that can call back into it.
+static void dropIconic(std::list<SIconicWindow>::iterator it) {
+    if (it->timer)
+        wl_event_source_remove(it->timer);
+    g_iconic.erase(it);
+}
+
+// The only place the machine's state changes. Its side effects: the report to
+// the app, and the timer and pong listener each state needs. If a timer can't
+// be set up, the record ends: the app is told normal if it was told iconic,
+// and is never told iconic without a way back.
+static void stepIconic(SIconicWindow& e, Xcsd::IconicEvent event) {
+    using Xcsd::Iconic;
+    const auto w    = e.window.lock();
+    const auto prev = e.state;
+    auto       step = Xcsd::iconicStep(prev, event);
+    dbg("iconic %d -> %d (event %d, report %d)", (int)prev, (int)step.next, (int)event, (int)step.report);
+    auto toldIconic = [](Iconic s) { return s == Iconic::Hiding || s == Iconic::Reported || s == Iconic::Bouncing; };
+
+    bool ok = true;
+    if (step.next == Iconic::Pending && (prev != Iconic::Pending || event == Xcsd::IconicEvent::Request))
+        ok = armIconicTimer(e, Xcsd::ICONIFY_HIDE_GRACE_MS); // a new click restarts the grace
+    else if (step.report == Xcsd::IconicReport::IconicAwaitAck)
+        ok = armIconicTimer(e, step.next == Iconic::Bouncing ? Xcsd::ICONIFY_ACK_TIMEOUT_MS : 0);
+    else if (step.next == Iconic::Bouncing && prev == Iconic::Hiding) // restored before it answered
+        ok = armIconicTimer(e, e.ponged ? 1 : Xcsd::ICONIFY_ACK_TIMEOUT_MS);
+    else if (step.next == Iconic::Reported && prev != Iconic::Reported)
+        armIconicTimer(e, 0); // disarm
+    if (!ok) {
+        dbg("iconic: no timer");
+        step = {Iconic::None, toldIconic(prev) ? Xcsd::IconicReport::Normal : Xcsd::IconicReport::Nothing};
+    }
+
+    e.state = step.next;
+    if (step.next != Iconic::Hiding && step.next != Iconic::Bouncing)
+        e.pingSeq = 0; // only these wait for an answer
+    if (step.next == Iconic::None)
+        dropIconic(std::ranges::find_if(g_iconic, [&](const auto& x) { return &x == &e; }));
+    if (!w)
+        return;
+    switch (step.report) {
+        case Xcsd::IconicReport::Normal: reportIconic(w, false); break;
+        case Xcsd::IconicReport::ClearRecord: XcsdCompat::reportHidden(w, false); break;
+        case Xcsd::IconicReport::IconicAwaitAck: {
+            reportIconic(w, true);
+            // A pong for a ping sent after the report means the app has read it
+            // (onPong). An app without _NET_WM_PING gets a short fixed wait.
+            e.ponged  = false;
+            e.pingSeq = ++g_pingSeq ? g_pingSeq : ++g_pingSeq; // never 0
+            if (!sendPing(w, e.pingSeq)) {
+                e.pingSeq = 0;
+                e.ponged  = true;
+                armIconicTimer(e, Xcsd::ICONIFY_NO_PING_MS);
+            }
+            break;
+        }
+        case Xcsd::IconicReport::Nothing: break;
+    }
+}
+
+// Event for a window: Request and Refused create its record; other events on
+// a window without one do nothing.
+static void stepIconic(const PHLWINDOW& w, Xcsd::IconicEvent event) {
+    if (!XcsdCompat::MINIMIZE_SUPPORTED)
+        return;
+    for (auto it = g_iconic.begin(); it != g_iconic.end();)
+        it = it->window.expired() ? (dropIconic(it++), it) : std::next(it);
+    auto it = std::ranges::find_if(g_iconic, [&](const auto& e) { return e.window.lock() == w; });
+    if (it == g_iconic.end()) {
+        if (event != Xcsd::IconicEvent::Request && event != Xcsd::IconicEvent::Refused)
+            return;
+        it = g_iconic.insert(g_iconic.end(), SIconicWindow{.window = w});
+    }
+    stepIconic(*it, event);
+}
+
+static void clearIconic() {
+    while (!g_iconic.empty())
+        dropIconic(g_iconic.begin());
+}
+
+// Unload hand-off. The marker lives on the X window, so it outlasts this
+// library; the next load reads and deletes it. Interned at load.
+static xcb_atom_t g_unfinishedAtom = XCB_ATOM_NONE;
+
+static void internUnfinishedAtom(xcb_connection_t* conn) {
+    static constexpr std::string_view NAME = "_HYPR_XCSD_MINIMIZE_UNFINISHED";
+    auto* r = xcb_intern_atom_reply(conn, xcb_intern_atom(conn, 0, NAME.size(), NAME.data()), nullptr);
+    g_unfinishedAtom = r ? r->atom : XCB_ATOM_NONE;
+    free(r);
+}
+
+// Unloading: answer what can be answered now (Reset), and mark windows whose
+// answer is still owed so the next load finishes it.
+static void handOffIconic() {
+    if (!g_pXWayland || !g_pXWayland->m_wm)
+        return;
+    auto* conn = xwmConnection(g_pXWayland->m_wm.get());
+    if (g_unfinishedAtom == XCB_ATOM_NONE && !g_iconic.empty())
+        internUnfinishedAtom(conn); // Xwayland started after this load
+    std::vector<PHLWINDOW> windows;
+    for (const auto& e : g_iconic) {
+        const auto w  = e.window.lock();
+        const auto id = XcsdCompat::x11id(w);
+        if (!w || !id)
+            continue;
+        if (Xcsd::iconicUnfinished(e.state) && g_unfinishedAtom != XCB_ATOM_NONE) {
+            const uint32_t one = 1;
+            xcb_change_property(conn, XCB_PROP_MODE_REPLACE, *id, g_unfinishedAtom, XCB_ATOM_CARDINAL, 32, 1, &one);
+            dbg("hand off xid=0x%x", *id);
+        }
+        windows.push_back(w);
+    }
+    for (const auto& w : windows)
+        stepIconic(w, Xcsd::IconicEvent::Reset);
+    xcb_flush(conn);
+}
+
+// Loading: finish a hand-off from the previous load.
+static void resumeIconic(xcb_connection_t* conn, const PHLWINDOW& w, xcb_window_t id) {
+    if (!XcsdCompat::MINIMIZE_SUPPORTED || g_unfinishedAtom == XCB_ATOM_NONE)
+        return;
+    auto* r = xcb_get_property_reply(conn, xcb_get_property(conn, 1 /* delete */, id, g_unfinishedAtom, XCB_ATOM_CARDINAL, 0, 1), nullptr);
+    const bool marked = r && r->format == 32 && xcb_get_property_value_length(r) > 0;
+    free(r);
+    if (!marked || !XcsdCompat::mapped(w))
+        return;
+    dbg("resume xid=0x%x", id);
+    // Tracking resumes only for a window still eligible; anything else just
+    // gets its answer (a bounded bounce).
+    if (hasTag(w) && XcsdCompat::hiddenSpecial(XcsdCompat::workspace(w))) {
+        stepIconic(w, Xcsd::IconicEvent::Request);
+        stepIconic(w, Xcsd::IconicEvent::Hidden);
+    } else
+        stepIconic(w, Xcsd::IconicEvent::Refused);
+}
 
 static void onButton(IPointer::SButtonEvent e, Event::SCallbackInfo& info) {
     if (!info.cancelled) {
@@ -262,6 +519,15 @@ static void onMoveResize(xcb_client_message_event_t* e) {
         g_dragWindow = w;
 }
 
+static int64_t msSinceClick() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - g_clickTime).count();
+}
+
+static bool clickedRecently(const PHLWINDOW& w, int64_t elapsed) {
+    const auto surf = w->resource();
+    return Xcsd::followsClick(surf && g_clickSurface.lock() == surf, elapsed);
+}
+
 // Omarchy suppresses app maximize requests on every window and offers its own
 // title bar button instead. x11-csd windows have that bar hidden, so their own
 // maximize button is the only control left. Honour its request through the
@@ -281,9 +547,8 @@ static void onWmState(xcb_client_message_event_t* e) {
     if (!namesMaximize)
         return;
 
-    const auto surf    = w->resource();
-    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - g_clickTime).count();
-    const bool clicked = Xcsd::followsClick(surf && g_clickSurface.lock() == surf, elapsed);
+    const auto elapsed = msSinceClick();
+    const bool clicked = clickedRecently(w, elapsed);
     const auto client  = Fullscreen::controller()->getFullscreenModes(w).client;
     dbg("wmstate maximize xid=0x%x action=%u clicked=%d elapsed=%lld client=%d", e->window, e->data.data32[0], (int)clicked,
         (long long)elapsed, (int)client);
@@ -306,6 +571,38 @@ static void onWmState(xcb_client_message_event_t* e) {
     syncReportedMaximize(w);
 }
 
+// x11-csd windows have the server bar, and its minimize button, hidden, so the
+// app's own button is the only one left. Hyprland files an iconify request and
+// never acts on it. Announce it as Hyprland's own minimize request only right
+// after a click on the focused window: apps also iconify themselves (some
+// fullscreen games on focus loss), and the desktop's minimize moves the window
+// and focus. Restore stays with the dock. What the app is told meanwhile, and
+// for a refused request, is the Xcsd::Iconic machine (stepIconic).
+static void onChangeState(xcb_client_message_event_t* e) {
+    // Without a minimize event (0.56) leave the request, and the click, alone.
+    if (!XcsdCompat::MINIMIZE_SUPPORTED || !Xcsd::requestsIconify(e->format, e->data.data32[0]))
+        return;
+    const auto w = windowForXID(e->window);
+    if (!w || !XcsdCompat::mapped(w) || w->isHidden() || XcsdCompat::overrideRedirect(w) || !hasTag(w))
+        return;
+
+    const auto elapsed = msSinceClick();
+    const bool clicked = clickedRecently(w, elapsed);
+    const bool focused = Desktop::focusState()->window() == w;
+    dbg("iconify xid=0x%x clicked=%d focused=%d elapsed=%lld", e->window, (int)clicked, (int)focused, (long long)elapsed);
+    const auto t = g_layoutManager->dragController()->target();
+    if (!clicked || !focused || (t && t->window() == w)) {
+        // Refused: tell the app so, or a toolkit that latched its request
+        // (Qt) ignores every later minimize. Not while a request is pending.
+        stepIconic(w, Xcsd::IconicEvent::Refused);
+        return;
+    }
+    g_clickSurface.reset(); // one click, one minimize
+    // Pending before the announcement: a handler may move the window at once.
+    stepIconic(w, Xcsd::IconicEvent::Request);
+    XcsdCompat::requestMinimize(w);
+}
+
 typedef void (*origClientMessage)(void*, xcb_client_message_event_t*);
 static void hkClientMessage(void* thisptr, xcb_client_message_event_t* e) {
     if (e->format == 32 && e->type == HYPRATOMS["_NET_WM_MOVERESIZE"]) {
@@ -319,6 +616,14 @@ static void hkClientMessage(void* thisptr, xcb_client_message_event_t* e) {
     if (e->format == 32 && e->type == HYPRATOMS["_NET_WM_STATE"]) {
         try {
             onWmState(e);
+        } catch (...) {}
+    } else if (e->type == HYPRATOMS["WM_CHANGE_STATE"]) {
+        try {
+            onChangeState(e);
+        } catch (...) {}
+    } else if (e->format == 32 && e->type == HYPRATOMS["WM_PROTOCOLS"] && e->data.data32[0] == HYPRATOMS["_NET_WM_PING"]) {
+        try {
+            onPong(e->data.data32[2], e->data.data32[1]);
         } catch (...) {}
     }
 }
@@ -387,6 +692,7 @@ static void sweepExisting() {
     if (!g_pXWayland || !g_pXWayland->m_wm)
         return;
     auto* conn = xwmConnection(g_pXWayland->m_wm.get());
+    internUnfinishedAtom(conn);
     for (const auto& w : Desktop::windowState()->windows()) {
         const auto id = XcsdCompat::x11id(w);
         if (!id || XcsdCompat::overrideRedirect(w))
@@ -394,6 +700,7 @@ static void sweepExisting() {
         auto* r = fetchMotif(conn, *id);
         applyMotif(w, r); // the window is known; avoid another O(W) lookup
         free(r);
+        resumeIconic(conn, w, *id);
     }
     g_drainIdle = wl_event_loop_add_idle(g_pCompositor->m_wlEventLoop, [](void*) {
         g_drainIdle = nullptr;
@@ -412,6 +719,11 @@ static void forgetHooks() {
     g_hookProp = nullptr;
     g_buttonListener.reset();
     g_fullscreenListener.reset();
+    g_moveListener.reset();
+    g_activeListener.reset();
+    g_closeListener.reset();
+    g_specialListener.reset();
+    clearIconic();
     g_dragWindow.reset();
     g_clickSurface.reset();
 }
@@ -468,15 +780,46 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
                 syncReportedMaximize(w);
             } catch (...) {}
         });
+        g_moveListener = Event::bus()->m_events.window.moveToWorkspace.listen([](PHLWINDOW w, PHLWORKSPACE ws) {
+            try {
+                if (ws)
+                    stepIconic(w, XcsdCompat::hiddenSpecial(ws) ? Xcsd::IconicEvent::Hidden : Xcsd::IconicEvent::Unhidden);
+            } catch (...) {}
+        });
+        g_activeListener = Event::bus()->m_events.window.active.listen([](PHLWINDOW w, Desktop::eFocusReason) {
+            try {
+                stepIconic(w, Xcsd::IconicEvent::Unhidden);
+            } catch (...) {}
+        });
+        // A special workspace shown on a monitor shows every window on it.
+        g_specialListener = Event::bus()->m_events.workspace.specialActive.listen([](PHLWORKSPACE ws, PHLMONITOR) {
+            try {
+                if (!ws || XcsdCompat::hiddenSpecial(ws))
+                    return;
+                std::vector<PHLWINDOW> shown;
+                for (const auto& e : g_iconic)
+                    if (const auto w = e.window.lock(); w && XcsdCompat::workspace(w) == ws)
+                        shown.push_back(w);
+                for (const auto& w : shown)
+                    stepIconic(w, Xcsd::IconicEvent::Unhidden);
+            } catch (...) {}
+        });
+        g_closeListener = Event::bus()->m_events.window.close.listen([](PHLWINDOW w) {
+            try {
+                stepIconic(w, Xcsd::IconicEvent::Unmapped);
+            } catch (...) {}
+        });
         if (!HyprlandAPI::addLuaFunction(handle, "xcsd", "drag_active", luaDragActive))
             throw std::runtime_error("hypr-xcsd: cannot expose native drag state");
         if (!HyprlandAPI::addLuaFunction(handle, "xcsd", "override_redirect", luaOverrideRedirect))
             throw std::runtime_error("hypr-xcsd: cannot expose X11 popup classification");
         dbg("init ok");
         sweepExisting();
-        return {"hypr-xcsd", "Native move/resize for XWayland client-side-decorated windows", "local", "1.1"};
+        return {"hypr-xcsd", "Native move/resize for XWayland client-side-decorated windows", "local", "1.2"};
     } catch (...) {
         cancelDrain();
+        // A resumed request is handed on again, as on unload.
+        try { handOffIconic(); } catch (...) {}
         try { clearTags(); } catch (...) {}
         // Hyprland removes hooks/Lua functions on failed init; EXIT is skipped.
         forgetHooks();
@@ -492,6 +835,7 @@ APICALL EXPORT void PLUGIN_EXIT() {
             g_layoutManager->endDragTarget();
     }
     cancelDrain();
+    handOffIconic();
     // Give the title bars back; hooks and Lua functions are removed by Hyprland.
     clearTags();
     forgetHooks();

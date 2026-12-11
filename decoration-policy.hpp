@@ -37,4 +37,121 @@ constexpr int64_t CLICK_GRACE_MS = 1000;
 constexpr bool followsClick(bool sameWindow, int64_t elapsedMs) {
     return sameWindow && elapsedMs >= 0 && elapsedMs <= CLICK_GRACE_MS;
 }
+
+// ICCCM WM_CHANGE_STATE carries the state a client asks for; IconicState (3)
+// is how every toolkit's iconify (XIconifyWindow) asks to be minimized.
+// WithdrawnState means unmapping, not minimizing, even though Hyprland files
+// it as a minimize request; NormalState is a restore the desktop's dock owns.
+constexpr uint32_t ICCCM_ICONIC_STATE = 3;
+constexpr bool requestsIconify(uint8_t format, uint32_t state) {
+    return format == 32 && state == ICCCM_ICONIC_STATE;
+}
+
+// What an app that asked to be minimized is told, per window. Hyprland has
+// no minimized state; the desktop minimizes by moving the window to a special
+// (hidden) workspace. A WM that refuses an iconify leaves WM_STATE Normal, but
+// some toolkits (Qt) mark themselves minimized when they ask and ignore every
+// later minimize until they see the WM report iconic and then normal. A
+// client reads a property when it handles its change notification, not when
+// it changed, so it only sees iconic if that is still the value then. Every
+// iconic report is therefore followed by a _NET_WM_PING, and the app is not
+// told normal again before it has answered (X events arrive in order, so the
+// answer proves it read iconic), or the answer timed out.
+//
+//   state     event                      next      tell the app
+//   None      Request                    Pending   -   (grace timer runs)
+//   None      Refused                    Bouncing  IconicAwaitAck
+//   Pending   Hidden                     Hiding    IconicAwaitAck
+//   Pending   GraceExpired, Untagged     Bouncing  IconicAwaitAck  (desktop didn't hide it)
+//   Pending   Unmapped, Reset            None      -
+//   Pending   others                     Pending   -
+//   Hiding    Acked                      Reported  -
+//   Hiding    Unhidden, Untagged         Bouncing  -   (normal once it answers)
+//   Hiding    Reset                      None      Normal
+//   Hiding    Unmapped                   None      ClearRecord
+//   Hiding    others                     Hiding    -
+//   Reported  Unhidden, Untagged, Reset  None      Normal
+//   Reported  Unmapped                   None      ClearRecord (Hyprland writes WM_STATE on unmap/remap)
+//   Reported  others                     Reported  -
+//   Bouncing  Acked, Reset               None      Normal
+//   Bouncing  Request                    Pending   Normal  (a new click: its own grace;
+//                                                  a latched app can't ask, so no
+//                                                  round trip is owed)
+//   Bouncing  Hidden                     Hiding    -   (already told iconic)
+//   Bouncing  Unmapped                   None      ClearRecord
+//   Bouncing  others                     Bouncing  -
+//   None      others                     None      -
+//
+// Request: an iconify the gate accepted and announced. Refused: one it
+// didn't (no click, not focused, dragging). Hidden: moved to a special
+// workspace that isn't shown. Unhidden: moved anywhere shown, focused, or its
+// special workspace shown. Acked: the pong, or a timeout. Untagged: the
+// window lost x11-csd. Reset: the plugin unloads (or fails to load), with no
+// time left to wait for an answer; a window whose answer is still owed is then
+// marked on the X window (iconicUnfinished) and the next load resumes it:
+// Request and Hidden if it is tagged and hidden, otherwise Refused.
+enum class Iconic { None, Pending, Hiding, Reported, Bouncing };
+enum class IconicEvent { Request, Refused, Hidden, Unhidden, GraceExpired, Acked, Unmapped, Untagged, Reset };
+enum class IconicReport { Nothing, IconicAwaitAck, Normal, ClearRecord };
+struct IconicStep {
+    Iconic       next;
+    IconicReport report = IconicReport::Nothing;
+    constexpr bool operator==(const IconicStep&) const = default;
+};
+constexpr int64_t ICONIFY_HIDE_GRACE_MS  = 2000; // the desktop's minimize to land
+constexpr int64_t ICONIFY_ACK_TIMEOUT_MS = 2000; // a hung app's pong
+constexpr int64_t ICONIFY_NO_PING_MS     = 250;  // apps without _NET_WM_PING
+constexpr IconicStep iconicStep(Iconic s, IconicEvent e) {
+    using enum IconicEvent;
+    using R = IconicReport;
+    switch (s) {
+        case Iconic::None:
+            if (e == Request)
+                return {Iconic::Pending};
+            if (e == Refused)
+                return {Iconic::Bouncing, R::IconicAwaitAck};
+            return {Iconic::None};
+        case Iconic::Pending:
+            switch (e) {
+                case Hidden: return {Iconic::Hiding, R::IconicAwaitAck};
+                case GraceExpired:
+                case Untagged: return {Iconic::Bouncing, R::IconicAwaitAck};
+                case Unmapped:
+                case Reset: return {Iconic::None};
+                default: return {Iconic::Pending};
+            }
+        case Iconic::Hiding:
+            switch (e) {
+                case Acked: return {Iconic::Reported};
+                case Unhidden:
+                case Untagged: return {Iconic::Bouncing};
+                case Reset: return {Iconic::None, R::Normal};
+                case Unmapped: return {Iconic::None, R::ClearRecord};
+                default: return {Iconic::Hiding};
+            }
+        case Iconic::Reported:
+            switch (e) {
+                case Unhidden:
+                case Untagged:
+                case Reset: return {Iconic::None, R::Normal};
+                case Unmapped: return {Iconic::None, R::ClearRecord};
+                default: return {Iconic::Reported};
+            }
+        case Iconic::Bouncing:
+            switch (e) {
+                case Acked:
+                case Reset: return {Iconic::None, R::Normal};
+                case Request: return {Iconic::Pending, R::Normal};
+                case Hidden: return {Iconic::Hiding};
+                case Unmapped: return {Iconic::None, R::ClearRecord};
+                default: return {Iconic::Bouncing};
+            }
+    }
+    return {Iconic::None};
+}
+// Unloading mid-request: the app may still be latched, so the next load must
+// finish the answer.
+constexpr bool iconicUnfinished(Iconic s) {
+    return s == Iconic::Pending || s == Iconic::Hiding || s == Iconic::Bouncing;
+}
 }

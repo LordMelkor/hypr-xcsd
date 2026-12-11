@@ -36,4 +36,85 @@ int main() {
     assert(!followsClick(true, Xcsd::CLICK_GRACE_MS + 1)); // self-maximize later
     assert(!followsClick(false, 10));                     // click was on another window
     assert(!followsClick(true, -1));                      // clock went backwards
+
+    using Xcsd::requestsIconify;
+    assert(requestsIconify(32, 3));   // IconicState: an app's own minimize button
+    assert(!requestsIconify(32, 1));  // NormalState: restore belongs to the dock
+    assert(!requestsIconify(32, 0));  // WithdrawnState: unmap, not minimize
+    assert(!requestsIconify(8, 3));   // malformed message
+
+    // The minimized-report machine: every state against every event.
+    using Xcsd::Iconic, Xcsd::IconicEvent, Xcsd::IconicReport, Xcsd::IconicStep, Xcsd::iconicStep;
+    using enum IconicEvent;
+    using R = IconicReport;
+    constexpr IconicEvent ALL[]    = {Request, Refused, Hidden, Unhidden, GraceExpired, Acked, Unmapped, Untagged, Reset};
+    constexpr Iconic      STATES[] = {Iconic::None, Iconic::Pending, Iconic::Hiding, Iconic::Reported, Iconic::Bouncing};
+    auto expect = [](Iconic s, IconicEvent e) -> IconicStep {
+        switch (s) {
+            case Iconic::None:
+                return e == Request ? IconicStep{Iconic::Pending} :
+                    e == Refused    ? IconicStep{Iconic::Bouncing, R::IconicAwaitAck} : // undo a refused request
+                                      IconicStep{Iconic::None};
+            case Iconic::Pending:
+                return e == Hidden                     ? IconicStep{Iconic::Hiding, R::IconicAwaitAck} :
+                    e == GraceExpired || e == Untagged ? IconicStep{Iconic::Bouncing, R::IconicAwaitAck} : // dock off
+                    e == Unmapped || e == Reset        ? IconicStep{Iconic::None} :
+                                                         IconicStep{Iconic::Pending}; // e.g. GTK's second iconify
+            case Iconic::Hiding:
+                return e == Acked                  ? IconicStep{Iconic::Reported} :
+                    e == Unhidden || e == Untagged ? IconicStep{Iconic::Bouncing} : // quick restore: wait for the answer
+                    e == Reset                     ? IconicStep{Iconic::None, R::Normal} :
+                    e == Unmapped                  ? IconicStep{Iconic::None, R::ClearRecord} :
+                                                     IconicStep{Iconic::Hiding};
+            case Iconic::Reported:
+                return e == Unhidden || e == Untagged || e == Reset ? IconicStep{Iconic::None, R::Normal} :
+                    e == Unmapped                                   ? IconicStep{Iconic::None, R::ClearRecord} :
+                                                                      IconicStep{Iconic::Reported};
+            case Iconic::Bouncing:
+                return e == Acked || e == Reset ? IconicStep{Iconic::None, R::Normal} :
+                    e == Request                ? IconicStep{Iconic::Pending, R::Normal} : // new click, new grace
+                    e == Hidden                 ? IconicStep{Iconic::Hiding} :
+                    e == Unmapped               ? IconicStep{Iconic::None, R::ClearRecord} :
+                                                  IconicStep{Iconic::Bouncing};
+        }
+        return {Iconic::None};
+    };
+    for (auto s : STATES)
+        for (auto e : ALL)
+            assert(iconicStep(s, e) == expect(s, e));
+    // Invariant: a state the app was told iconic in is only left for another
+    // such state or with Normal/ClearRecord: a visible window is never left
+    // believing it is iconic.
+    auto toldIconic = [](Iconic s) { return s == Iconic::Hiding || s == Iconic::Reported || s == Iconic::Bouncing; };
+    for (auto s : STATES)
+        for (auto e : ALL) {
+            const auto step = iconicStep(s, e);
+            if (toldIconic(s))
+                assert(toldIconic(step.next) || step.report == R::Normal || step.report == R::ClearRecord);
+            // ...and only entered with the report that tells it (and pings).
+            if (!toldIconic(s) && toldIconic(step.next))
+                assert(step.report == R::IconicAwaitAck);
+            // Normal is only ever said after the answer (Acked), or when there
+            // is none to wait for: unload, unmap, a fresh request.
+            if (step.report == R::Normal && s != Iconic::Reported)
+                assert(e == Acked || e == Reset || e == Request);
+        }
+    for (auto s : STATES)
+        assert(iconicStep(s, Reset).next == Iconic::None);
+    // Review cases. Refused, clicked Request, stale Acked, Hidden: ends hidden-and-told.
+    {
+        auto s = iconicStep(Iconic::None, Refused).next;
+        s      = iconicStep(s, Request).next;
+        s      = iconicStep(s, Acked).next;
+        assert(iconicStep(s, Hidden) == (IconicStep{Iconic::Hiding, R::IconicAwaitAck}));
+    }
+    // Hidden then restored before the app answered: normal only after the answer.
+    {
+        auto s = iconicStep(iconicStep(Iconic::None, Request).next, Hidden).next;
+        assert(iconicStep(s, Unhidden) == IconicStep{Iconic::Bouncing});
+        assert(iconicStep(Iconic::Bouncing, Acked) == (IconicStep{Iconic::None, R::Normal}));
+    }
+    // Unload hand-off: exactly the states whose answer is still owed.
+    for (auto s : STATES)
+        assert(Xcsd::iconicUnfinished(s) == (s == Iconic::Pending || s == Iconic::Hiding || s == Iconic::Bouncing));
 }

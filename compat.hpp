@@ -35,6 +35,29 @@ namespace XcsdCompat {
         if (w->backend().isX11())
             w->backend().setMaximized(maximized);
     }
+    // Announce a client's minimize request exactly as Hyprland does for one
+    // from a foreign-toplevel client: socket2 "minimized" and the event bus
+    // (Lua hl.on("window.minimize")). Hyprland itself drops X11 iconify
+    // requests; what minimizing means is left to the desktop's config.
+    inline bool requestMinimize(const PHLWINDOW& w) {
+        IPC::Socket2::sock()->postEvent({.event = "minimized", .data = std::format("{:x},1", rc<uintptr_t>(w.get()))});
+        Event::bus()->m_events.window.minimize.emit(w, true);
+        return true;
+    }
+    // _NET_WM_STATE_HIDDEN and Hyprland's own record of it (which also makes
+    // its later WM_STATE writes, on remap, say Iconic). WM_STATE is main.cpp's.
+    constexpr bool MINIMIZE_SUPPORTED = true;
+    // A special workspace not shown on any monitor: where a minimized window waits.
+    inline bool hiddenSpecial(const PHLWORKSPACE& ws) {
+        return ws && ws->type() == Workspace::eWorkspaceType::SPECIAL && !ws->visible();
+    }
+    inline PHLWORKSPACE workspace(const PHLWINDOW& w) {
+        return w->m_workspace;
+    }
+    inline void reportHidden(const PHLWINDOW& w, bool hidden) {
+        if (w->backend().isX11())
+            w->backend().setMinimized(hidden);
+    }
 }
 #else
 namespace XcsdCompat {
@@ -66,6 +89,22 @@ namespace XcsdCompat {
             return;
         xs->m_maximized = maximized;
         xs->setFullscreen(xs->m_fullscreen);
+    }
+    // 0.56 has no window.minimize event to announce a request on.
+    inline bool requestMinimize(const PHLWINDOW&) {
+        return false;
+    }
+    // 0.56 has no minimize event, so the minimize path (and these) never runs.
+    constexpr bool MINIMIZE_SUPPORTED = false;
+    inline bool hiddenSpecial(const PHLWORKSPACE&) {
+        return false;
+    }
+    inline PHLWORKSPACE workspace(const PHLWINDOW&) {
+        return nullptr;
+    }
+    inline void reportHidden(const PHLWINDOW& w, bool hidden) {
+        if (const auto xs = w ? w->m_xwaylandSurface.lock() : nullptr)
+            xs->setMinimized(hidden);
     }
 }
 #endif
