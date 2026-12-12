@@ -1,3 +1,4 @@
 *.so
 *.tmp
 tests/decoration-policy
+__pycache__/
