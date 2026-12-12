@@ -4,10 +4,11 @@ The fixture acts like an app's own minimize button: it sends ICCCM
 WM_CHANGE_STATE IconicState (what XIconifyWindow sends) when it sees a button
 release. The plugin must announce that as Hyprland's minimize request (socket2
 "minimized>>ADDRESS,1", Lua window.minimize) only right after a click on the
-focused, x11-csd window, once per click, and report WM_STATE Iconic while the
-desktop keeps the window on a special workspace. A refused iconify must still
-be answered iconic, then normal only after the fixture answers the plugin's
-_NET_WM_PING (Qt's minimize latch needs that round trip). The compositor's config must float
+focused, x11-csd window, once per click. While the desktop keeps the window on
+a special workspace the app is told nothing (as after Super + M), so it keeps
+drawing; when the window comes back it is told iconic, then normal only after
+the fixture answers the plugin's _NET_WM_PING. A refused iconify gets the same
+round trip at once (Qt's minimize latch needs it). The compositor's config must float
 the fixture:
 
   hl.window_rule({ name = "fixture-float", match = { title = "^xcsd min.*" }, float = true })
@@ -247,12 +248,17 @@ try:
 
     if EXPECT_DOCK:
         wait_client(T, lambda c: c['workspace']['name'] == 'special:minimized', 'routed to the dock')
-        wait_wm_state(win, ICONIC, 'the app is told it is iconic while hidden')
+        time.sleep(.5)
+        assert wm_state(win) != ICONIC, ('a parked app is told nothing, so it keeps drawing', wm_state(win))
         ctl('dispatch', 'hl.dsp.window.move({ workspace = "%s", follow = true, window = "address:%s" })'
             % (c['workspace']['id'], addr))
         wait_client(T, lambda c: c['workspace']['name'] != 'special:minimized', 'brought back')
+        ping = wait_ping(win)
+        assert wm_state(win) == ICONIC, ('back: iconic is reported before the ping', wm_state(win))
+        pong(ping)
         wait_wm_state(win, NORMAL, 'the app is told it is normal again')
-        results.append('xcsd.lua routing: moved to special:minimized, reported iconic, then normal when back')
+        results.append('xcsd.lua routing: moved to special:minimized, told nothing while parked, '
+                       'iconic then normal when back')
 
     wait_click(win, T, 2, 'click, then Normal and Withdrawn requests')
     iconify(win, NORMAL)

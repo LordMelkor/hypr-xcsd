@@ -280,9 +280,8 @@ static CHyprSignalListener                   g_fullscreenListener;
 struct SIconicWindow {
     PHLWINDOWREF        window;
     Xcsd::Iconic        state = Xcsd::Iconic::None;
-    wl_event_source*    timer  = nullptr; // Pending: grace; Hiding/Bouncing: pong, ack timeout
-    uint32_t            pingSeq = 0;      // Hiding/Bouncing: the ping whose answer is awaited
-    bool                ponged  = false;  // the answer arrived (handled from the timer)
+    wl_event_source*    timer  = nullptr; // Pending: grace; Bouncing: pong, ack timeout
+    uint32_t            pingSeq = 0;      // Bouncing: the ping whose answer is awaited
 };
 static std::list<SIconicWindow> g_iconic;
 static CHyprSignalListener      g_moveListener, g_activeListener, g_closeListener, g_specialListener;
@@ -342,7 +341,6 @@ static void onPong(xcb_window_t id, uint32_t seq) {
         if (e.pingSeq && e.pingSeq == seq && XcsdCompat::x11id(e.window.lock()) == id) {
             dbg("pong xid=0x%x", id);
             e.pingSeq = 0;
-            e.ponged  = true;
             armIconicTimer(e, 1);
         }
 }
@@ -380,13 +378,12 @@ static void stepIconic(SIconicWindow& e, Xcsd::IconicEvent event) {
     const auto prev = e.state;
     auto       step = Xcsd::iconicStep(prev, event);
     dbg("iconic %d -> %d (event %d, report %d)", (int)prev, (int)step.next, (int)event, (int)step.report);
-    auto toldIconic = [](Iconic s) { return s == Iconic::Hiding || s == Iconic::Reported || s == Iconic::Bouncing; };
+    auto toldIconic = [](Iconic s) { return s == Iconic::Bouncing; };
 
     bool ok = true;
-    switch (Xcsd::iconicTimer(prev, event, step, e.ponged)) {
+    switch (Xcsd::iconicTimer(prev, event, step)) {
         case Xcsd::IconicTimer::Grace: ok = armIconicTimer(e, Xcsd::ICONIFY_HIDE_GRACE_MS); break;
         case Xcsd::IconicTimer::AckTimeout: ok = armIconicTimer(e, Xcsd::ICONIFY_ACK_TIMEOUT_MS); break;
-        case Xcsd::IconicTimer::Settle: ok = armIconicTimer(e, 1); break;
         case Xcsd::IconicTimer::Disarm:
             if (e.timer)
                 armIconicTimer(e, 0);
@@ -399,8 +396,8 @@ static void stepIconic(SIconicWindow& e, Xcsd::IconicEvent event) {
     }
 
     e.state = step.next;
-    if (step.next != Iconic::Hiding && step.next != Iconic::Bouncing)
-        e.pingSeq = 0; // only these wait for an answer
+    if (step.next != Iconic::Bouncing)
+        e.pingSeq = 0; // only Bouncing waits for an answer
     if (step.next == Iconic::None)
         dropIconic(std::ranges::find_if(g_iconic, [&](const auto& x) { return &x == &e; }));
     if (!w)
@@ -412,11 +409,9 @@ static void stepIconic(SIconicWindow& e, Xcsd::IconicEvent event) {
             reportIconic(w, true);
             // A pong for a ping sent after the report means the app has read it
             // (onPong). An app without _NET_WM_PING gets a short fixed wait.
-            e.ponged  = false;
             e.pingSeq = ++g_pingSeq ? g_pingSeq : ++g_pingSeq; // never 0
             if (!sendPing(w, e.pingSeq)) {
                 e.pingSeq = 0;
-                e.ponged  = true;
                 armIconicTimer(e, Xcsd::ICONIFY_NO_PING_MS);
             }
             break;

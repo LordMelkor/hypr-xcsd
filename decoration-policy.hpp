@@ -149,26 +149,30 @@ constexpr std::optional<bool> maximizeChange(std::optional<bool> request, bool m
 // told normal again before it has answered (X events arrive in order, so the
 // answer proves it read iconic), or the answer timed out.
 //
+// While the desktop keeps the window parked the app is told nothing, as after
+// Super + M: an app told it is iconic may stop drawing (Chromium/CEF, such as
+// Steam, commits a blank frame on _NET_WM_STATE_HIDDEN), and the desktop's
+// preview of the parked window then shows that blank frame. The round trip
+// the app is owed runs when the window comes back instead.
+//
 //   state     event                      next      tell the app
 //   None      Request                    Pending   -   (grace timer runs)
 //   None      Refused                    Bouncing  IconicAwaitAck
-//   Pending   Hidden                     Hiding    IconicAwaitAck
+//   Pending   Hidden                     Parked    -   (owes the round trip)
 //   Pending   GraceExpired, Untagged     Bouncing  IconicAwaitAck  (desktop didn't hide it)
 //   Pending   Unmapped, Reset            None      -
 //   Pending   others                     Pending   -
-//   Hiding    Acked                      Reported  -
-//   Hiding    Unhidden, Untagged         Bouncing  -   (normal once it answers)
-//   Hiding    Reset                      None      Normal
-//   Hiding    Unmapped                   None      ClearRecord
-//   Hiding    others                     Hiding    -
-//   Reported  Unhidden, Untagged, Reset  None      Normal
-//   Reported  Unmapped                   None      ClearRecord (Hyprland writes WM_STATE on unmap/remap)
-//   Reported  others                     Reported  -
+//   Parked    Unhidden, Untagged         Bouncing  IconicAwaitAck  (back: pay what is owed)
+//   Parked    Unmapped, Reset            None      -
+//   Parked    others                     Parked    -
 //   Bouncing  Acked, Reset               None      Normal
 //   Bouncing  Request                    Pending   Normal  (a new click: its own grace;
 //                                                  a latched app can't ask, so no
 //                                                  round trip is owed)
-//   Bouncing  Hidden                     Hiding    -   (already told iconic)
+//   Bouncing  Hidden                     Parked    Normal  (hidden again before the
+//                                                  answer: parked windows are told
+//                                                  nothing, and the round trip is
+//                                                  owed again on return)
 //   Bouncing  Unmapped                   None      ClearRecord
 //   Bouncing  others                     Bouncing  -
 //   None      others                     None      -
@@ -178,10 +182,10 @@ constexpr std::optional<bool> maximizeChange(std::optional<bool> request, bool m
 // workspace that isn't shown. Unhidden: moved anywhere shown, focused, or its
 // special workspace shown. Acked: the pong, or a timeout. Untagged: the
 // window lost x11-csd. Reset: the plugin unloads (or fails to load), with no
-// time left to wait for an answer; a window whose answer is still owed is then
+// time left to wait for an answer; a window still owed its round trip is then
 // marked on the X window (iconicUnfinished) and the next load resumes it:
 // Request and Hidden if it is tagged and hidden, otherwise Refused.
-enum class Iconic { None, Pending, Hiding, Reported, Bouncing };
+enum class Iconic { None, Pending, Parked, Bouncing };
 enum class IconicEvent { Request, Refused, Hidden, Unhidden, GraceExpired, Acked, Unmapped, Untagged, Reset };
 enum class IconicReport { Nothing, IconicAwaitAck, Normal, ClearRecord };
 struct IconicStep {
@@ -204,36 +208,27 @@ constexpr IconicStep iconicStep(Iconic s, IconicEvent e) {
             return {Iconic::None};
         case Iconic::Pending:
             switch (e) {
-                case Hidden: return {Iconic::Hiding, R::IconicAwaitAck};
+                case Hidden: return {Iconic::Parked};
                 case GraceExpired:
                 case Untagged: return {Iconic::Bouncing, R::IconicAwaitAck};
                 case Unmapped:
                 case Reset: return {Iconic::None};
                 default: return {Iconic::Pending};
             }
-        case Iconic::Hiding:
-            switch (e) {
-                case Acked: return {Iconic::Reported};
-                case Unhidden:
-                case Untagged: return {Iconic::Bouncing};
-                case Reset: return {Iconic::None, R::Normal};
-                case Unmapped: return {Iconic::None, R::ClearRecord};
-                default: return {Iconic::Hiding};
-            }
-        case Iconic::Reported:
+        case Iconic::Parked:
             switch (e) {
                 case Unhidden:
-                case Untagged:
-                case Reset: return {Iconic::None, R::Normal};
-                case Unmapped: return {Iconic::None, R::ClearRecord};
-                default: return {Iconic::Reported};
+                case Untagged: return {Iconic::Bouncing, R::IconicAwaitAck};
+                case Unmapped:
+                case Reset: return {Iconic::None};
+                default: return {Iconic::Parked};
             }
         case Iconic::Bouncing:
             switch (e) {
                 case Acked:
                 case Reset: return {Iconic::None, R::Normal};
                 case Request: return {Iconic::Pending, R::Normal};
-                case Hidden: return {Iconic::Hiding};
+                case Hidden: return {Iconic::Parked, R::Normal};
                 case Unmapped: return {Iconic::None, R::ClearRecord};
                 default: return {Iconic::Bouncing};
             }
@@ -241,27 +236,25 @@ constexpr IconicStep iconicStep(Iconic s, IconicEvent e) {
     return {Iconic::None};
 }
 // Each record has one timer, and the states that wait need it running:
-// Pending waits for the desktop (grace), Hiding and Bouncing for the app's
-// answer (ack timeout). So no record waits forever: when the timer fires,
-// Pending gets GraceExpired and Hiding/Bouncing get Acked (iconicTimeout).
+// Pending waits for the desktop (grace), Bouncing for the app's answer (ack
+// timeout). So no record waits forever: when the timer fires, Pending gets
+// GraceExpired and Bouncing gets Acked (iconicTimeout). Parked waits for the
+// desktop to bring the window back, with no timer.
 //   Grace       (re)start the desktop's grace: entering Pending, or a new click
-//   AckTimeout  a new ping went out, or a restore came before the answer
-//   Settle      the answer already came: finish on the next loop turn
-//   Disarm      nothing left to wait for (Reported, or the record ends)
+//   AckTimeout  a new ping went out
+//   Disarm      nothing to time (Parked, or the record ends)
 //   Keep        a self-loop of a waiting state: its timer is already running
 // An app without _NET_WM_PING has no answer to wait for; the runtime then
 // shortens AckTimeout to ICONIFY_NO_PING_MS.
-enum class IconicTimer { Keep, Grace, AckTimeout, Settle, Disarm };
+enum class IconicTimer { Keep, Grace, AckTimeout, Disarm };
 constexpr bool iconicWaits(Iconic s) {
-    return s == Iconic::Pending || s == Iconic::Hiding || s == Iconic::Bouncing;
+    return s == Iconic::Pending || s == Iconic::Bouncing;
 }
-constexpr IconicTimer iconicTimer(Iconic prev, IconicEvent e, IconicStep step, bool answered) {
+constexpr IconicTimer iconicTimer(Iconic prev, IconicEvent e, IconicStep step) {
     if (step.next == Iconic::Pending)
         return prev != Iconic::Pending || e == IconicEvent::Request ? IconicTimer::Grace : IconicTimer::Keep;
     if (step.report == IconicReport::IconicAwaitAck)
         return IconicTimer::AckTimeout;
-    if (step.next == Iconic::Bouncing && prev == Iconic::Hiding)
-        return answered ? IconicTimer::Settle : IconicTimer::AckTimeout;
     if (!iconicWaits(step.next))
         return IconicTimer::Disarm;
     return IconicTimer::Keep;
@@ -270,8 +263,8 @@ constexpr IconicEvent iconicTimeout(Iconic s) {
     return s == Iconic::Pending ? IconicEvent::GraceExpired : IconicEvent::Acked;
 }
 // Unloading mid-request: the app may still be latched, so the next load must
-// finish the answer.
+// finish the answer. A parked window still owes its round trip.
 constexpr bool iconicUnfinished(Iconic s) {
-    return s == Iconic::Pending || s == Iconic::Hiding || s == Iconic::Bouncing;
+    return s == Iconic::Pending || s == Iconic::Parked || s == Iconic::Bouncing;
 }
 }
