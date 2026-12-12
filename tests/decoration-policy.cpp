@@ -12,13 +12,7 @@ int main() {
     assert(!requestsNoDecorations(8, none));
     assert(!requestsNoDecorations(0, {}));
     assert(!requestsNoDecorations(32, std::span(none).first(2)));
-    // Full transition sequence: no hint -> CSD -> SSD -> deleted -> malformed -> CSD.
-    assert(!requestsNoDecorations(0, {}));
-    assert(requestsNoDecorations(32, none));
-    assert(!requestsNoDecorations(32, server));
-    assert(!requestsNoDecorations(0, {}));
-    assert(!requestsNoDecorations(32, std::span(none).first(1)));
-    assert(requestsNoDecorations(32, none));
+    // Tag changes over time are exercised on a real window in x11-decoration.py.
 
     using Xcsd::requestedMaximized;
     assert(requestedMaximized(1, true, false) == true);   // add (Steam's click) maximizes
@@ -32,8 +26,8 @@ int main() {
 
     using Xcsd::followsClick;
     assert(followsClick(true, 0));
-    assert(followsClick(true, Xcsd::CLICK_GRACE_MS));
-    assert(!followsClick(true, Xcsd::CLICK_GRACE_MS + 1)); // self-maximize later
+    assert(followsClick(true, 1000));
+    assert(!followsClick(true, 1001)); // self-maximize later
     assert(!followsClick(false, 10));                     // click was on another window
     assert(!followsClick(true, -1));                      // clock went backwards
 
@@ -68,125 +62,100 @@ int main() {
 
     // What the decoration object is told back, so it agrees with the bar.
     using Xcsd::frameModeReply;
-    assert(frameModeReply(true, true, true, 2) == 1u);   // Hyprland said server to a self-framed window
-    assert(!frameModeReply(true, true, true, 1));        // already told client
-    assert(!frameModeReply(true, false, true, 2));       // keeps the bar: Hyprland's answer stands
-    assert(frameModeReply(true, false, true, 1) == 2u);  // switched to asking for server: bar returns
-    assert(frameModeReply(true, true, false, 1) == 2u);  // unload: Hyprland's answer again, with the bar
-    assert(!frameModeReply(false, true, true, 0));       // no object (GTK4): nothing to tell
+    assert(frameModeReply(true, true, 2) == 1u);   // Hyprland said server to a self-framed window
+    assert(!frameModeReply(true, true, 1));        // already told client
+    assert(!frameModeReply(false, true, 2));       // keeps the bar: Hyprland's answer stands
+    assert(frameModeReply(false, true, 1) == 2u);  // switched to asking for server: bar returns
+    assert(frameModeReply(true, false, 1) == 2u);  // unload: Hyprland's answer again, with the bar
 
-    // A Wayland app's maximize request (set or unset alike) flips.
-    assert(requestedMaximized(Xcsd::XDG_MAXIMIZE_ACTION, true, false) == true);
-    assert(requestedMaximized(Xcsd::XDG_MAXIMIZE_ACTION, true, true) == false);
+    using Xcsd::needsFrameReport;
+    assert(needsFrameReport(true, false, true));   // loaded between initial configure and map
+    assert(needsFrameReport(true, true, true));    // map forces maximized despite the existing tag
+    assert(!needsFrameReport(false, false, true)); // server frame stays stock at map
+    assert(needsFrameReport(false, true, false));  // give the frame back on untag
+    assert(needsFrameReport(true, false, false));  // switch to client decorations mid-life
+    assert(!needsFrameReport(true, true, false));  // ordinary redraw
 
-    // The minimized-report machine: every state against every event.
-    using Xcsd::Iconic, Xcsd::IconicEvent, Xcsd::IconicReport, Xcsd::IconicStep, Xcsd::iconicStep;
+    using Xcsd::XdgFrameStates, Xcsd::xdgFrameStates, Xcsd::maximizeChange;
+    constexpr XdgFrameStates normal{false, false}, maximized{true, false}, tiled{false, true}, both{true, true};
+    assert(xdgFrameStates(true, false, false, true) == normal); // initial configure, even on remap
+    assert(xdgFrameStates(true, true, true, false) == normal);
+    assert(xdgFrameStates(true, true, true, true) == maximized);
+    assert(xdgFrameStates(true, true, false, false) == tiled);
+    assert(xdgFrameStates(true, true, false, true) == both);
+    assert(xdgFrameStates(false, true, true, false) == both);   // give Hyprland its defaults back
+    assert(xdgFrameStates(false, false, true, false) == tiled);
+
+    using Xcsd::insetFrame;
+    assert(insetFrame(14, 12, 800, 560, 828, 589));
+    assert(insetFrame(0, 12, 800, 560, 800, 572));
+    assert(insetFrame(10, 0, 800, 560, 810, 560));
+    assert(!insetFrame(0, 0, 800, 560, 840, 600));
+    assert(!insetFrame(-2, 3, 800, 560, 840, 600));
+    assert(!insetFrame(2, 3, 800, 560, 801, 600));
+    assert(!insetFrame(2, 3, 800, 560, 840, 562));
+    assert(!insetFrame(2, 3, 0, 560, 840, 600));
+
+    using Xcsd::opaqueSpan;
+    assert((opaqueSpan(700, 800, 1) == std::pair{700., 800.}));
+    assert((opaqueSpan(11, 20, 1.5) == std::pair{8., 12.}));
+    assert((opaqueSpan(-11, 20, 1.5) == std::pair{-7., 13.}));
+    assert((opaqueSpan(1, 1, 2) == std::pair{1., 0.}));
+
+    assert(maximizeChange(true, false) == true);
+    assert(maximizeChange(false, true) == false);
+    assert(!maximizeChange(true, true));
+    assert(!maximizeChange(false, false));
+
+    // X11 iconify contract. Each event specifies the next state, what the
+    // client is told and how long we can wait. A restore before the pong
+    // must defer Normal. A stale pong cannot end a new request's grace.
+    using Xcsd::Iconic, Xcsd::IconicEvent, Xcsd::IconicStep, Xcsd::IconicTimer;
     using enum IconicEvent;
-    using R = IconicReport;
-    constexpr IconicEvent ALL[]    = {Request, Refused, Hidden, Unhidden, GraceExpired, Acked, Unmapped, Untagged, Reset};
-    constexpr Iconic      STATES[] = {Iconic::None, Iconic::Pending, Iconic::Hiding, Iconic::Reported, Iconic::Bouncing};
-    auto expect = [](Iconic s, IconicEvent e) -> IconicStep {
-        switch (s) {
-            case Iconic::None:
-                return e == Request ? IconicStep{Iconic::Pending} :
-                    e == Refused    ? IconicStep{Iconic::Bouncing, R::IconicAwaitAck} : // undo a refused request
-                                      IconicStep{Iconic::None};
-            case Iconic::Pending:
-                return e == Hidden                     ? IconicStep{Iconic::Hiding, R::IconicAwaitAck} :
-                    e == GraceExpired || e == Untagged ? IconicStep{Iconic::Bouncing, R::IconicAwaitAck} : // dock off
-                    e == Unmapped || e == Reset        ? IconicStep{Iconic::None} :
-                                                         IconicStep{Iconic::Pending}; // e.g. GTK's second iconify
-            case Iconic::Hiding:
-                return e == Acked                  ? IconicStep{Iconic::Reported} :
-                    e == Unhidden || e == Untagged ? IconicStep{Iconic::Bouncing} : // quick restore: wait for the answer
-                    e == Reset                     ? IconicStep{Iconic::None, R::Normal} :
-                    e == Unmapped                  ? IconicStep{Iconic::None, R::ClearRecord} :
-                                                     IconicStep{Iconic::Hiding};
-            case Iconic::Reported:
-                return e == Unhidden || e == Untagged || e == Reset ? IconicStep{Iconic::None, R::Normal} :
-                    e == Unmapped                                   ? IconicStep{Iconic::None, R::ClearRecord} :
-                                                                      IconicStep{Iconic::Reported};
-            case Iconic::Bouncing:
-                return e == Acked || e == Reset ? IconicStep{Iconic::None, R::Normal} :
-                    e == Request                ? IconicStep{Iconic::Pending, R::Normal} : // new click, new grace
-                    e == Hidden                 ? IconicStep{Iconic::Hiding} :
-                    e == Unmapped               ? IconicStep{Iconic::None, R::ClearRecord} :
-                                                  IconicStep{Iconic::Bouncing};
-        }
-        return {Iconic::None};
+    using R = Xcsd::IconicReport;
+    using T = IconicTimer;
+    struct Outcome {
+        IconicStep step;
+        T timer;
+        T afterPong = timer;
     };
-    for (auto s : STATES)
-        for (auto e : ALL)
-            assert(iconicStep(s, e) == expect(s, e));
-    // Invariant: a state the app was told iconic in is only left for another
-    // such state or with Normal/ClearRecord: a visible window is never left
-    // believing it is iconic.
-    auto toldIconic = [](Iconic s) { return s == Iconic::Hiding || s == Iconic::Reported || s == Iconic::Bouncing; };
-    for (auto s : STATES)
-        for (auto e : ALL) {
-            const auto step = iconicStep(s, e);
-            if (toldIconic(s))
-                assert(toldIconic(step.next) || step.report == R::Normal || step.report == R::ClearRecord);
-            // ...and only entered with the report that tells it (and pings).
-            if (!toldIconic(s) && toldIconic(step.next))
-                assert(step.report == R::IconicAwaitAck);
-            // Normal is only ever said after the answer (Acked), or when there
-            // is none to wait for: unload, unmap, a fresh request.
-            if (step.report == R::Normal && s != Iconic::Reported)
-                assert(e == Acked || e == Reset || e == Request);
+    constexpr Outcome idle{{Iconic::None}, T::Disarm};
+    constexpr Outcome start{{Iconic::Pending}, T::Grace}, retry{{Iconic::Pending, R::Normal}, T::Grace};
+    constexpr Outcome pending{{Iconic::Pending}, T::Keep};
+    constexpr Outcome hide{{Iconic::Hiding, R::IconicAwaitAck}, T::AckTimeout}, hiding{{Iconic::Hiding}, T::Keep};
+    constexpr Outcome refuse{{Iconic::Bouncing, R::IconicAwaitAck}, T::AckTimeout}, bouncing{{Iconic::Bouncing}, T::Keep};
+    constexpr Outcome restore{{Iconic::Bouncing}, T::AckTimeout, T::Settle};
+    constexpr Outcome reported{{Iconic::Reported}, T::Disarm}, finish{{Iconic::None, R::Normal}, T::Disarm};
+    constexpr Outcome clear{{Iconic::None, R::ClearRecord}, T::Disarm};
+    constexpr IconicEvent events[] = {Request, Refused, Hidden, Unhidden, GraceExpired, Acked, Unmapped, Untagged, Reset};
+    struct Row {
+        Iconic from;
+        bool waiting;
+        std::array<Outcome, std::size(events)> outcomes;
+    };
+    constexpr Row rows[] = {
+        //                         Request   Refused   Hidden    Unhidden  GraceExpired  Acked     Unmapped  Untagged  Reset
+        {Iconic::None,     false, {start,    refuse,   idle,     idle,     idle,         idle,     idle,     idle,     idle}},
+        {Iconic::Pending,  true,  {start,    pending,  hide,     pending,  refuse,       pending,  idle,     refuse,   idle}},
+        {Iconic::Hiding,   true,  {hiding,   hiding,   hiding,   restore,  hiding,       reported, clear,    restore,  finish}},
+        {Iconic::Reported, false, {reported, reported, reported, finish,   reported,     reported, clear,    finish,   finish}},
+        {Iconic::Bouncing, true,  {retry,    bouncing, hiding,   bouncing, bouncing,     finish,   clear,    bouncing, finish}},
+    };
+    for (const auto& row : rows) {
+        // Every outstanding answer needs a timer and a hand-off on unload.
+        assert(Xcsd::iconicWaits(row.from) == row.waiting);
+        assert(Xcsd::iconicUnfinished(row.from) == row.waiting);
+        for (size_t i = 0; i < std::size(events); ++i) {
+            const auto step = Xcsd::iconicStep(row.from, events[i]);
+            const auto& expected = row.outcomes[i];
+            assert(step == expected.step);
+            assert(Xcsd::iconicTimer(row.from, events[i], step, false) == expected.timer);
+            assert(Xcsd::iconicTimer(row.from, events[i], step, true) == expected.afterPong);
         }
-    for (auto s : STATES)
-        assert(iconicStep(s, Reset).next == Iconic::None);
-    // Review cases. Refused, clicked Request, stale Acked, Hidden: ends hidden-and-told.
-    {
-        auto s = iconicStep(Iconic::None, Refused).next;
-        s      = iconicStep(s, Request).next;
-        s      = iconicStep(s, Acked).next;
-        assert(iconicStep(s, Hidden) == (IconicStep{Iconic::Hiding, R::IconicAwaitAck}));
     }
-    // Hidden then restored before the app answered: normal only after the answer.
-    {
-        auto s = iconicStep(iconicStep(Iconic::None, Request).next, Hidden).next;
-        assert(iconicStep(s, Unhidden) == IconicStep{Iconic::Bouncing});
-        assert(iconicStep(Iconic::Bouncing, Acked) == (IconicStep{Iconic::None, R::Normal}));
-    }
-    // The timer: no record waits without one running, and its firing ends the wait.
-    using Xcsd::IconicTimer, Xcsd::iconicTimer, Xcsd::iconicWaits, Xcsd::iconicTimeout;
-    for (auto s : STATES)
-        for (auto e : ALL)
-            for (bool answered : {false, true}) {
-                const auto step = iconicStep(s, e);
-                const auto t    = iconicTimer(s, e, step, answered);
-                if (iconicWaits(step.next)) {
-                    assert(t != IconicTimer::Disarm);
-                    // Keep only where the same wait goes on with its timer running:
-                    // a self-loop, or Bouncing -> Hiding on the same ping.
-                    auto awaitsAnswer = [](Iconic x) { return x == Iconic::Hiding || x == Iconic::Bouncing; };
-                    if (t == IconicTimer::Keep)
-                        assert(s == step.next || (awaitsAnswer(s) && awaitsAnswer(step.next)));
-                    // A new click's request gets its own grace.
-                    if (e == Request && step.next == Iconic::Pending)
-                        assert(t == IconicTimer::Grace);
-                } else
-                    assert(t == IconicTimer::Disarm);
-                // A new ping is always given the full answer timeout.
-                if (step.report == R::IconicAwaitAck)
-                    assert(t == IconicTimer::AckTimeout);
-                // Settling at once only after the answer came.
-                if (t == IconicTimer::Settle)
-                    assert(answered);
-            }
-    // Firing only the timer ends every wait: grace, then at most one answer timeout.
-    for (auto s : STATES) {
-        auto cur = s;
-        for (int i = 0; i < 3 && iconicWaits(cur); i++)
-            cur = iconicStep(cur, iconicTimeout(cur)).next;
-        assert(!iconicWaits(cur));
-    }
-    // The case the adversarial review found: a carried-out minimize waits for
-    // the answer with the timeout running, not disarmed.
-    assert(iconicTimer(Iconic::Pending, Hidden, iconicStep(Iconic::Pending, Hidden), false) == IconicTimer::AckTimeout);
-    // Unload hand-off: exactly the states whose answer is still owed.
-    for (auto s : STATES)
-        assert(Xcsd::iconicUnfinished(s) == (s == Iconic::Pending || s == Iconic::Hiding || s == Iconic::Bouncing));
+    // No desktop action, no client reply: grace must initiate the iconic
+    // round trip and an answer timeout must finish it even for a hung app.
+    assert(Xcsd::iconicTimeout(Iconic::Pending) == GraceExpired);
+    assert(Xcsd::iconicTimeout(Iconic::Hiding) == Acked);
+    assert(Xcsd::iconicTimeout(Iconic::Bouncing) == Acked);
 }

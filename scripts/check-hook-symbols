@@ -15,6 +15,11 @@ if [ "$defs" -eq 0 ] || [ "$parsed" -ne "$defs" ]; then
   echo "could not parse every SIG_ definition in hook-signatures.hpp ($parsed of $defs)"
   exit 1
 fi
+# The pre-backend CWindow API identifies 0.56, where only X11 hooks
+# are installed and opaqueRegion has no render context parameter.
+if printf '%s\n' "$symbols" | grep -qxF 'Desktop::View::CWindow::isX11OverrideRedirect()'; then
+  sigs=$(printf '%s\n' "$sigs" | grep '^CXWM::')
+fi
 status=0
 for sig in $(printf '%s\n' "$sigs" | tr ' ' '\037'); do
   sig=$(printf '%s' "$sig" | tr '\037' ' ')
