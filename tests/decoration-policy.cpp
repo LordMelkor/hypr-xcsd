@@ -108,8 +108,8 @@ int main() {
     assert(!maximizeChange(false, false));
 
     // X11 iconify contract. Each event specifies the next state, what the
-    // client is told and how long we can wait. A restore before the pong
-    // must defer Normal. A stale pong cannot end a new request's grace.
+    // client is told and how long we can wait. A parked window is told
+    // nothing (as after Super + M) and owes the round trip on return.
     using Xcsd::Iconic, Xcsd::IconicEvent, Xcsd::IconicStep, Xcsd::IconicTimer;
     using enum IconicEvent;
     using R = Xcsd::IconicReport;
@@ -117,45 +117,46 @@ int main() {
     struct Outcome {
         IconicStep step;
         T timer;
-        T afterPong = timer;
     };
     constexpr Outcome idle{{Iconic::None}, T::Disarm};
     constexpr Outcome start{{Iconic::Pending}, T::Grace}, retry{{Iconic::Pending, R::Normal}, T::Grace};
     constexpr Outcome pending{{Iconic::Pending}, T::Keep};
-    constexpr Outcome hide{{Iconic::Hiding, R::IconicAwaitAck}, T::AckTimeout}, hiding{{Iconic::Hiding}, T::Keep};
-    constexpr Outcome refuse{{Iconic::Bouncing, R::IconicAwaitAck}, T::AckTimeout}, bouncing{{Iconic::Bouncing}, T::Keep};
-    constexpr Outcome restore{{Iconic::Bouncing}, T::AckTimeout, T::Settle};
-    constexpr Outcome reported{{Iconic::Reported}, T::Disarm}, finish{{Iconic::None, R::Normal}, T::Disarm};
+    constexpr Outcome park{{Iconic::Parked}, T::Disarm}, parked{{Iconic::Parked}, T::Disarm};
+    constexpr Outcome repark{{Iconic::Parked, R::Normal}, T::Disarm};
+    constexpr Outcome bounce{{Iconic::Bouncing, R::IconicAwaitAck}, T::AckTimeout}, bouncing{{Iconic::Bouncing}, T::Keep};
+    constexpr Outcome finish{{Iconic::None, R::Normal}, T::Disarm};
     constexpr Outcome clear{{Iconic::None, R::ClearRecord}, T::Disarm};
     constexpr IconicEvent events[] = {Request, Refused, Hidden, Unhidden, GraceExpired, Acked, Unmapped, Untagged, Reset};
     struct Row {
         Iconic from;
-        bool waiting;
+        bool waiting, unfinished;
         std::array<Outcome, std::size(events)> outcomes;
     };
     constexpr Row rows[] = {
-        //                         Request   Refused   Hidden    Unhidden  GraceExpired  Acked     Unmapped  Untagged  Reset
-        {Iconic::None,     false, {start,    refuse,   idle,     idle,     idle,         idle,     idle,     idle,     idle}},
-        {Iconic::Pending,  true,  {start,    pending,  hide,     pending,  refuse,       pending,  idle,     refuse,   idle}},
-        {Iconic::Hiding,   true,  {hiding,   hiding,   hiding,   restore,  hiding,       reported, clear,    restore,  finish}},
-        {Iconic::Reported, false, {reported, reported, reported, finish,   reported,     reported, clear,    finish,   finish}},
-        {Iconic::Bouncing, true,  {retry,    bouncing, hiding,   bouncing, bouncing,     finish,   clear,    bouncing, finish}},
+        //                                Request   Refused   Hidden    Unhidden  GraceExpired  Acked     Unmapped  Untagged  Reset
+        {Iconic::None,     false, false, {start,    bounce,   idle,     idle,     idle,         idle,     idle,     idle,     idle}},
+        {Iconic::Pending,  true,  true,  {start,    pending,  park,     pending,  bounce,       pending,  idle,     bounce,   idle}},
+        {Iconic::Parked,   false, true,  {parked,   parked,   parked,   bounce,   parked,       parked,   idle,     bounce,   idle}},
+        {Iconic::Bouncing, true,  true,  {retry,    bouncing, repark,   bouncing, bouncing,     finish,   clear,    bouncing, finish}},
     };
     for (const auto& row : rows) {
-        // Every outstanding answer needs a timer and a hand-off on unload.
+        // Every outstanding answer needs a timer; every owed round trip a
+        // hand-off on unload.
         assert(Xcsd::iconicWaits(row.from) == row.waiting);
-        assert(Xcsd::iconicUnfinished(row.from) == row.waiting);
+        assert(Xcsd::iconicUnfinished(row.from) == row.unfinished);
         for (size_t i = 0; i < std::size(events); ++i) {
             const auto step = Xcsd::iconicStep(row.from, events[i]);
             const auto& expected = row.outcomes[i];
             assert(step == expected.step);
-            assert(Xcsd::iconicTimer(row.from, events[i], step, false) == expected.timer);
-            assert(Xcsd::iconicTimer(row.from, events[i], step, true) == expected.afterPong);
+            assert(Xcsd::iconicTimer(row.from, events[i], step) == expected.timer);
+            // A parked window is never told iconic: its app keeps drawing,
+            // so the desktop's preview of it is not blank.
+            if (step.next == Iconic::Parked)
+                assert(step.report != R::IconicAwaitAck);
         }
     }
     // No desktop action, no client reply: grace must initiate the iconic
     // round trip and an answer timeout must finish it even for a hung app.
     assert(Xcsd::iconicTimeout(Iconic::Pending) == GraceExpired);
-    assert(Xcsd::iconicTimeout(Iconic::Hiding) == Acked);
     assert(Xcsd::iconicTimeout(Iconic::Bouncing) == Acked);
 }
