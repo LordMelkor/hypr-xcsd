@@ -96,6 +96,12 @@ int main() {
     assert(!insetFrame(2, 3, 800, 560, 840, 562));
     assert(!insetFrame(2, 3, 0, 560, 840, 600));
 
+    using Xcsd::opaqueSpan;
+    assert((opaqueSpan(700, 800, 1) == std::pair{700., 800.}));
+    assert((opaqueSpan(11, 20, 1.5) == std::pair{8., 12.}));
+    assert((opaqueSpan(-11, 20, 1.5) == std::pair{-7., 13.}));
+    assert((opaqueSpan(1, 1, 2) == std::pair{1., 0.}));
+
     assert(maximizeChange(true, false) == true);
     assert(maximizeChange(false, true) == false);
     assert(!maximizeChange(true, true));

@@ -83,6 +83,7 @@ hl.config({ general = { gaps_in = 5, gaps_out = 10, border_size = 2 },
   debug = { disable_logs = false, log_damage = true } })
 hl.monitor({ output = "", mode = "2560x1080", position = "0x0", scale = 1 })
 hl.window_rule({ match = { class = ".*" }, float = true, move = "700 220", render_unfocused = true })
+hl.window_rule({ match = { title = "^xcsd-wayland-xdg-server$" }, move = "500 220" })
 hl.window_rule({ name = "fixture-size", match = { class = ".*" }, size = "800 560" })
 hl.window_rule({ match = { class = ".*" }, suppress_event = "maximize" })
 hl.plugin.load(%s)
@@ -512,6 +513,11 @@ def run_decoration_lifecycle(nested, pointer, fixtures):
     check(wait_for(fixture.client, lambda c: c is None) is None, 'short GTK3 window: Close responds inside the frame')
 
 
+def advance_map(fixture):
+    fixture.proc.stdin.write('\n')
+    fixture.proc.stdin.flush()
+
+
 def check_pixels(nested, fixture, client, own):
     # An opaque red margin surrounds the green xdg frame. The untagged
     # control retains stock sampling, starting in the red margin.
@@ -534,14 +540,51 @@ def check_pixels(nested, fixture, client, own):
     before = wait_for(sample, lambda colors: colors[:4] == expected)
     check(before[:4] == expected and red not in before[4:], fixture.mode + ': frame sampling and clipping', before)
     if own:
-        fixture.proc.stdin.write('\n')
-        fixture.proc.stdin.flush()
+        advance_map(fixture)
         after = wait_for(sample, lambda colors: colors[1] == blue)
         # Screen capture can force a full repaint. Independently check the
         # compositor invalidated the correct area on the partial commit.
         damage = f'Damage: Surface (extents): xy: {x + 780}, {y + 540} wh: 10, 10'
         check(after[:4] == [green, blue, green, green] and wait_for(lambda: damage in nested.ctl('rollinglog')),
               'xdg-client: right-edge repaint lands in the damaged region', (after, damage))
+
+
+def check_overlap(nested, neighbour, front):
+    # Both buffers declare full opacity. The front window's clipped 32px
+    # margin must still let the neighbour draw and repaint underneath.
+    x, y = front.client()['at']
+
+    def sample():
+        image = subprocess.check_output(['grim', '-t', 'ppm', '-g', f'{x-15},{y+205} 1x1', '-'],
+                                        env={**nested.env, 'WAYLAND_DISPLAY': nested.wayland}, timeout=3)
+        return image[-3:].hex()
+
+    before = sample()
+    advance_map(neighbour)
+    after = wait_for(sample, lambda color: color == '0000ff')
+    check((before, after) == ('00ff00', '0000ff'), 'xdg-client: clipped margin preserves neighbour repaint',
+          (before, after, neighbour.client()['at'], [x, y]))
+
+
+def check_subsurface_damage(nested, fixture):
+    # A screencopy can force a full repaint. Check each new damage record
+    # directly, including Hyprland's four-pixel expansion on every edge.
+    x, y = fixture.client()['at']
+
+    def step(event):
+        advance_map(fixture)
+        if fixture.messages.get(timeout=3)['event'] != event:
+            raise RuntimeError('unexpected child commit during ' + event)
+        return nested.ctl('rollinglog')
+
+    old = f'Damage: Box: xy: {x+96}, {y+96} wh: 28, 28'
+    new = f'Damage: Box: xy: {x+196}, {y+196} wh: 28, 28'
+    surface = f'Damage: Surface (extents): xy: {x+100}, {y+100} wh: 20, 20'
+    mapped = step('map')
+    moved = step('move')
+    check(surface in mapped and moved.count(old) > mapped.count(old) and moved.count(new) > mapped.count(new),
+          'xdg-client: moving child damages old and new frame positions')
+    check(step('unmap').count(new) > moved.count(new), 'xdg-client: unmap damages last child position')
 
 
 def run_map_lifecycle(nested, fixtures):
@@ -558,8 +601,10 @@ def run_map_lifecycle(nested, fixtures):
                     '-lwayland-client', '-o', nested.runtime / 'wayland-map'], check=True)
 
     nested.plugin('unload', PLUGIN)
+    # Blur can disable pass simplification and mask incorrect occlusion.
+    nested.eval('hl.config({ decoration = { blur = { enabled = false }, shadow = { enabled = false }, rounding = 0 } })')
     clients = []
-    for mode in ('xdg-client', 'xdg-server'):
+    for mode in ('xdg-server', 'xdg-client'):
         fixture = Fixture(nested, mode)
         clients.append(fixture)
         fixtures.append(fixture)
@@ -567,8 +612,7 @@ def run_map_lifecycle(nested, fixtures):
             raise RuntimeError(fixture.mode + ': missing initial configure: ' + fixture.protocol()[-500:])
     nested.plugin('load', PLUGIN)
     for fixture in clients:
-        fixture.proc.stdin.write('\n')
-        fixture.proc.stdin.flush()
+        advance_map(fixture)
         c = wait_for(fixture.client)
         if not c:
             raise RuntimeError(fixture.mode + ': did not map: ' + fixture.protocol()[-500:])
@@ -587,7 +631,11 @@ def run_map_lifecycle(nested, fixtures):
               and states and states[0] & (TILED | {MAXIMIZED}) == expected,
               fixture.mode + ': first mapped frame after load has matching tag, mode and states', (c['tags'], told, states))
         check_pixels(nested, fixture, c, own)
-        fixture.close()
+    neighbour, front = clients
+    check_overlap(nested, neighbour, front)
+    check_subsurface_damage(nested, front)
+    front.close()
+    neighbour.close()
 
 
 def check_saved_size(nested, fixtures):

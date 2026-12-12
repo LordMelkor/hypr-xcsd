@@ -1,7 +1,9 @@
 #pragma once
+#include <cmath>
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <utility>
 
 namespace Xcsd {
 // Motif flags/functions/decorations. Absent or invalid hints restore the bar.
@@ -117,6 +119,14 @@ constexpr XdgFrameStates xdgFrameStates(bool ownFrame, bool mapped, bool floatin
 // when the entire xdg geometry is inset in the committed main surface.
 constexpr bool insetFrame(double x, double y, double w, double h, double sw, double sh) {
     return (x > 0 || y > 0) && x >= 0 && y >= 0 && w > 0 && h > 0 && x + w <= sw && y + h <= sh;
+}
+
+// A draw clip is in output pixels. Only whole logical pixels inside it
+// can occlude a neighbour when Hyprland scales the opaque region back.
+inline std::pair<double, double> opaqueSpan(double start, double length, double scale) {
+    const auto first = std::ceil(start / scale);
+    const auto end   = std::floor((start + length) / scale);
+    return {first, end > first ? end - first : 0};
 }
 
 // xdg-shell set/unset supplies the desired state directly. X11 first

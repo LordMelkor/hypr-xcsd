@@ -50,6 +50,7 @@
 #include <hyprland/src/render/pass/Pass.hpp>
 #include <hyprland/src/output/Monitor.hpp>
 #include <hyprland/src/desktop/view/WLSurface.hpp>
+#include <hyprland/src/desktop/view/Subsurface.hpp>
 #include <hyprland/src/ipc/s2/S2.hpp>
 #include <hyprland/src/protocols/XDGShell.hpp>
 #include <hyprland/src/protocols/XDGDecoration.hpp>
@@ -835,6 +836,8 @@ static void answerFrameRequests(const SFrameRequests& r, const SP<CXDGToplevelRe
 // Translate only transient draw/input/damage coordinates, never layout,
 // client sizes or pending state.
 static CFunctionHook* g_pass   = nullptr;
+static CFunctionHook* g_opaque = nullptr;
+static CFunctionHook* g_coords = nullptr;
 static CFunctionHook* g_at     = nullptr;
 static CFunctionHook* g_box    = nullptr;
 static CFunctionHook* g_damage = nullptr;
@@ -849,15 +852,7 @@ static Vector2D frameOrigin(const PHLWINDOW& w) {
     return box.pos();
 }
 
-// Subsurface positions are relative to their root. Popup trees have
-// their own origin and their own view.
-static Vector2D surfaceOrigin(CWLSurfaceResource* surface) {
-    SP<CWLSurfaceResource> root;
-    if (surface && surface->m_role && surface->m_role->role() == SURFACE_ROLE_SUBSURFACE) {
-        const auto sub = static_cast<CSubsurfaceRole*>(surface->m_role.get())->m_subsurface.lock();
-        root = sub ? sub->t1Parent() : nullptr;
-        surface = root.get();
-    }
+static Vector2D toplevelOrigin(CWLSurfaceResource* surface) {
     if (!surface || !surface->m_role || surface->m_role->role() != SURFACE_ROLE_XDG_SHELL)
         return {};
     const auto hl = surface->m_hlSurface.lock();
@@ -876,7 +871,7 @@ static void alignPass(CSurfacePassElement::SRenderData& data) {
         // the renderer the full surface so its own UV/viewport math still
         // applies, then clip the shadow back to the original layout box.
         const auto monitor = data.pMonitor.lock();
-        if (!monitor)
+        if (!monitor || !data.surface)
             return;
         CBox clip{data.pos - monitor->m_position, Vector2D{data.w, data.h}};
         clip.scale(monitor->m_scale).round();
@@ -899,8 +894,40 @@ static void hkPass(Render::CRenderPass* self, UP<IPassElement>&& element) {
     reinterpret_cast<decltype(&hkPass)>(g_pass->m_original)(self, std::move(element));
 }
 
+// The pass subtracts opaque pixels from the damage of everything below.
+// Limit that claim to the effective clip set by alignPass.
+static CRegion hkOpaque(CSurfacePassElement* self, Render::CRenderContext& ctx) {
+    auto opaque = reinterpret_cast<decltype(&hkOpaque)>(g_opaque->m_original)(self, ctx);
+    const auto& data = self->m_data;
+    if (opaque.empty() || !data.mainSurface || data.popup || data.clipBox.empty() || frameOrigin(data.pWindow) == Vector2D{})
+        return opaque;
+    const auto monitor = data.pMonitor.lock();
+    if (!monitor || !data.surface)
+        return {};
+    const auto& clip   = data.clipBox;
+    const auto  [x, w] = Xcsd::opaqueSpan(clip.x, clip.w, monitor->m_scale);
+    const auto  [y, h] = Xcsd::opaqueSpan(clip.y, clip.h, monitor->m_scale);
+    if (w <= 0 || h <= 0)
+        return {};
+    opaque.intersect(x, y, w, h);
+    return opaque;
+}
+
+// Hyprland caches these coordinates for old/new damageBox calls on moves
+// and unmaps. They also feed getSurfaceBoxGlobal and damageSurface, so
+// those hooks must only translate the toplevel itself. Popups own a view.
+static Vector2D hkCoords(const Desktop::View::CSubsurface* self) {
+    const auto coords = reinterpret_cast<decltype(&hkCoords)>(g_coords->m_original)(self);
+    const auto hl = self->wlSurface();
+    const auto surface = hl ? hl->resource() : nullptr;
+    if (!surface || !surface->m_role || surface->m_role->role() != SURFACE_ROLE_SUBSURFACE)
+        return coords;
+    const auto sub = static_cast<CSubsurfaceRole*>(surface->m_role.get())->m_subsurface.lock();
+    return sub ? coords - toplevelOrigin(sub->t1Parent().get()) : coords;
+}
+
 static std::pair<SP<CWLSurfaceResource>, Vector2D> hkAt(CWLSurfaceResource* self, const Vector2D& pos, bool input) {
-    const auto offset = input && self->m_role && self->m_role->role() == SURFACE_ROLE_XDG_SHELL ? surfaceOrigin(self) : Vector2D{};
+    const auto offset = input ? toplevelOrigin(self) : Vector2D{};
     return reinterpret_cast<decltype(&hkAt)>(g_at->m_original)(self, pos + offset, input);
 }
 
@@ -910,19 +937,16 @@ static std::optional<CBox> hkBox(const Desktop::View::CWLSurface* self) {
     auto box = reinterpret_cast<decltype(&hkBox)>(g_box->m_original)(self);
     if (box) {
         const auto surf = self->resource();
-        const auto origin = surfaceOrigin(surf.get());
-        if (origin != Vector2D{}) {
-            box->translate(-origin);
-            if (surf->m_role->role() == SURFACE_ROLE_XDG_SHELL)
-                *box = CBox{box->pos(), surf->m_current.size};
-        }
+        const auto origin = toplevelOrigin(surf.get());
+        if (origin != Vector2D{})
+            *box = CBox{box->pos() - origin, surf->m_current.size};
     }
     return box;
 }
 
 // Hyprland passes the window or subsurface position separately from that box.
 static void hkDamage(Render::IHyprRenderer* self, SP<CWLSurfaceResource> surface, double x, double y, double scale) {
-    const auto origin = surfaceOrigin(surface.get());
+    const auto origin = toplevelOrigin(surface.get());
     reinterpret_cast<decltype(&hkDamage)>(g_damage->m_original)(self, std::move(surface), x - origin.x, y - origin.y, scale);
 }
 
@@ -1130,7 +1154,7 @@ static void forgetHooks() {
     g_closeListener.reset();
     g_specialListener.reset();
 #ifdef XCSD_HYPRLAND_057
-    g_pass = g_at = g_box = g_damage = nullptr;
+    g_pass = g_opaque = g_coords = g_at = g_box = g_damage = nullptr;
     g_createListener.reset();
     g_openListener.reset();
     g_floatingListener.reset();
@@ -1234,6 +1258,8 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         });
 #ifdef XCSD_HYPRLAND_057
         g_pass   = hookExact("CRenderPass3add", SIG_PASS, (void*)&hkPass);
+        g_opaque = hookExact("opaqueRegion", SIG_OPAQUE, (void*)&hkOpaque);
+        g_coords = hookExact("coordsGlobal", SIG_COORDS, (void*)&hkCoords);
         g_at     = hookExact("CWLSurfaceResource2at", SIG_AT, (void*)&hkAt);
         g_box    = hookExact("getSurfaceBoxGlobal", SIG_BOX, (void*)&hkBox);
         g_damage = hookExact("damageSurface", SIG_DAMAGE, (void*)&hkDamage);

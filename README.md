@@ -49,7 +49,7 @@ Omarchy's `omarchy update` doesn't run hyprpm. To rebuild the plugin automatical
 
 ## Updates and safety
 
-The plugin hooks two X11 functions and, on 0.57, four functions for Wayland rendering, pointer coordinates and damage. Their exact signatures are in `hook-signatures.hpp`. On startup it refuses to load if a required function is missing, ambiguous or has a different signature. In that case Hyprland keeps running normally, the app's own controls stay inert, and Super + drag still works.
+The plugin hooks two X11 functions and, on 0.57, six functions for Wayland rendering, pointer coordinates and damage. Their exact signatures are in `hook-signatures.hpp`. On startup it refuses to load if a required function is missing, ambiguous or has a different signature. In that case Hyprland keeps running normally, the app's own controls stay inert, and Super + drag still works.
 
 To check whether a Hyprland binary still matches before you update:
 
@@ -97,7 +97,7 @@ make test    # policy, maintenance and hook-symbol checks; no compositor needed
 - **Live X11 test:** `tests/x11-decoration.py` runs against a real Xwayland. It requires `XCSD_DISPOSABLE=1` and must only be pointed at a throwaway nested Hyprland, never your desktop session.
 - **Live maximize test:** `tests/x11-maximize.py` has the same requirements, plus the window rules in its docstring and real pointer clicks in the nested compositor (for example from a virtual pointer bound to it). It writes each step that needs a click to `$XCSD_STATUS`.
 - **Live minimize test:** `tests/x11-minimize.py` works the same way and watches Hyprland's event socket for the minimize request. With `XCSD_EXPECT_DOCK=1` it also checks that the config's `window.minimize` handler moved the window to `special:minimized`.
-- **Live Wayland test:** `tests/wayland-csd.py` needs the same disposable nested compositor (`XCSD_DISPOSABLE=1`, never your desktop session), Omarchy's titlebar plugin (`hyprbars`), and real pointer clicks through a virtual pointer. It builds a test-only Wayland protocol logger with `cc` and loads it into the disposable compositor to check the actual configure states. It also uses `wayland-scanner` and `wayland-protocols` to build a client that waits to map until the plugin loads. It samples a test pattern with `grim` inside the nested compositor and checks the damage log for a partial repaint. The temporary hiding rule enables background rendering for the nested output so clients receive frame callbacks between clicks.
+- **Live Wayland test:** `tests/wayland-csd.py` needs the same disposable nested compositor (`XCSD_DISPOSABLE=1`, never your desktop session), Omarchy's titlebar plugin (`hyprbars`), and real pointer clicks through a virtual pointer. It builds a test-only Wayland protocol logger with `cc` and loads it into the disposable compositor to check the actual configure states. It also uses `wayland-scanner` and `wayland-protocols` to build a client that waits to map until the plugin loads. It samples a test pattern with `grim` inside the nested compositor and checks overlapping windows, partial repaints and damage when a child surface moves or unmaps. The temporary hiding rule enables background rendering for the nested output so clients receive frame callbacks between clicks.
 - **Testing local changes through hyprpm:** register your checkout with `hyprpm add "file://$PWD"`. hyprpm builds committed source only, so commit before running `hyprpm update`.
 - **Contributor guardrails:** `AGENTS.md`.
 
