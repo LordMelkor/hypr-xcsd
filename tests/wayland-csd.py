@@ -652,6 +652,34 @@ def check_readd(nested, fixture, normal, frame):
           'swallow: reveal reconciles client-only maximize and frame size', (c['at'], c['size'], box, states))
 
 
+def check_failed_load(nested, fixture):
+    # Exercise the real loader after one valid hook, before any window sweep.
+    build = nested.runtime / 'mismatch'
+    build.mkdir()
+    for source in [ROOT / 'Makefile', ROOT / 'main.cpp', *ROOT.glob('*.hpp')]:
+        shutil.copy(source, build)
+    with (build / 'hook-signatures.hpp').open('a') as header:
+        header.write('\n#undef SIG_READ_PROP\n#define SIG_READ_PROP "CXWM::readProp(int)"\n')
+    subprocess.run(['make', '-s', '-C', build], check=True)
+
+    def snapshot():
+        c = fixture.client()
+        # A capabilities change can send only xdg_surface.configure. The
+        # toplevel state logger alone cannot detect that disturbance.
+        protocol = fixture.protocol()
+        return (len(re.findall(r'xdg_surface[#@]\d+\.configure\(', protocol)),
+                protocol.count('.wm_capabilities('), c['at'], c['size'], tags(c),
+                fixture.geometry(), fixture.command('controls', event='controls')['maximized'])
+
+    before = snapshot()
+    error = nested.ctl('plugin', 'load', str(build / 'hypr-xcsd.so'))
+    check('Hyprland no longer has CXWM::readProp(int)' in error,
+          'failed load: incompatible hook signature rejected', error)
+    time.sleep(.3)  # allow idle configures and the resulting GTK commit
+    after = snapshot()
+    check(after == before, 'failed load: no configure or frame change on an untouched GTK window', (before, after))
+
+
 def run_lifecycle(nested, fixtures):
     """Unload withdraws the tag and the minimize capability; load gives both
     to windows already open (the load sweep, with a new configure)."""
@@ -677,6 +705,7 @@ def run_lifecycle(nested, fixtures):
     nested.plugin('unload', PLUGIN)
     after = wait_for(state, lambda v: v == stock)
     check(after == stock, 'lifecycle: unload removes tag, disables minimize and restores stock states', after)
+    check_failed_load(nested, fixture)
     nested.plugin('load', PLUGIN)
     after = wait_for(state, lambda v: v == loaded)
     check(after == loaded, 'lifecycle: load restores tag, minimize and floating state on open window', after)

@@ -1000,8 +1000,9 @@ static void onWaylandState(const PHLWINDOW& w, const SP<CXDGToplevelResource>& t
     }
 }
 
-// reconfigure: the window may already have had its first configure (load sweep).
-static void trackWayland(const PHLWINDOW& w, bool reconfigure) {
+// A load sweep can reach a window after its first configure. Record it
+// before changing its frame or advertising capabilities, even if untagged.
+static void trackWayland(const PHLWINDOW& w, std::vector<PHLWINDOW>* sweep = nullptr) {
     if (!w || w->backend().isX11())
         return;
     const auto toplevel = xdgToplevel(w);
@@ -1027,11 +1028,13 @@ static void trackWayland(const PHLWINDOW& w, bool reconfigure) {
                 onWaylandState(w, t);
         } catch (...) {}
     });
+    if (sweep)
+        sweep->push_back(w);
     // A new toplevel has no decoration object yet (clients create it after
     // the toplevel), so it is judged on its commits; the first comes before map.
     if (XcsdCompat::mapped(w))
         syncFrame(w, toplevel);
-    advertiseMinimize(toplevel, true, reconfigure);
+    advertiseMinimize(toplevel, true, sweep != nullptr);
 }
 #endif
 
@@ -1066,8 +1069,8 @@ static void cancelDrain() {
     }
 }
 
-static void clearTags() {
-    for (const auto& w : Desktop::windowState()->windows()) {
+static void clearTags(const std::vector<PHLWINDOW>& windows) {
+    for (const auto& w : windows) {
         if (XcsdCompat::x11id(w))
             setTag(w, false);
         else {
@@ -1086,10 +1089,10 @@ static void clearTags() {
     }
 }
 
-static void sweepExisting() {
+static void sweepExisting(std::vector<PHLWINDOW>& touched) {
 #ifdef XCSD_HYPRLAND_057
     for (const auto& w : Desktop::windowState()->windows())
-        trackWayland(w, true);
+        trackWayland(w, &touched);
 #endif
     if (!g_pXWayland || !g_pXWayland->m_wm)
         return;
@@ -1099,6 +1102,7 @@ static void sweepExisting() {
         const auto id = XcsdCompat::x11id(w);
         if (!id || XcsdCompat::overrideRedirect(w))
             continue;
+        touched.push_back(w);
         auto* r = fetchMotif(conn, *id);
         applyMotif(w, r); // the window is known; avoid another O(W) lookup
         free(r);
@@ -1180,6 +1184,9 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     if (std::string(__hyprland_api_get_hash()) != __hyprland_api_get_client_hash())
         throw std::runtime_error("hypr-xcsd: built for a different Hyprland");
 
+    // Rollback must not send a capabilities configure to windows we never
+    // reached, including when hook registration fails before the sweep.
+    std::vector<PHLWINDOW> touched;
     try {
         g_hookCM   = hookExact("handleClientMessage", SIG_CLIENT_MESSAGE, (void*)&hkClientMessage);
         g_hookProp = hookExact("readProp", SIG_READ_PROP, (void*)&hkReadProp);
@@ -1239,7 +1246,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         // Before the first configure, so the tag is set before rules apply at map.
         g_createListener = Event::bus()->m_events.window.create.listen([](PHLWINDOW w) {
             try {
-                trackWayland(w, false);
+                trackWayland(w);
             } catch (...) {}
         });
 #endif
@@ -1248,13 +1255,13 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         if (!HyprlandAPI::addLuaFunction(handle, "xcsd", "override_redirect", luaOverrideRedirect))
             throw std::runtime_error("hypr-xcsd: cannot expose X11 popup classification");
         dbg("init ok");
-        sweepExisting();
+        sweepExisting(touched);
         return {"hypr-xcsd", "Native move/resize for XWayland client-side-decorated windows", "local", "1.2"};
     } catch (...) {
         cancelDrain();
         // A resumed request is handed on again, as on unload.
         try { handOffIconic(); } catch (...) {}
-        try { clearTags(); } catch (...) {}
+        try { clearTags(touched); } catch (...) {}
         // Hyprland removes hooks/Lua functions on failed init; EXIT is skipped.
         forgetHooks();
         throw;
@@ -1271,6 +1278,6 @@ APICALL EXPORT void PLUGIN_EXIT() {
     cancelDrain();
     handOffIconic();
     // Give the title bars back; hooks and Lua functions are removed by Hyprland.
-    clearTags();
+    clearTags(Desktop::windowState()->windows());
     forgetHooks();
 }
