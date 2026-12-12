@@ -4,7 +4,7 @@
 //
 // Hyprland advertises _NET_WM_MOVERESIZE but CXWM::handleClientMessage drops
 // it, so X11 apps (games and launchers, GTK/Qt/Electron under X11, ...) can't be dragged or
-// resized by their own title bar and edges. Two function hooks:
+// resized by their own title bar and edges. Two X11 function hooks:
 //
 //   CXWM::handleClientMessage  _NET_WM_MOVERESIZE -> the same native drag that
 //                              Wayland's xdg move/resize requests start.
@@ -29,7 +29,7 @@
 // tag mirrors explicit Motif no-decoration hints, never move/resize capability.
 // A cancellable Wayland idle source drains X events after the load sweep.
 // Init fails closed (throws, so
-// Hyprland unloads us) unless both hooks resolve uniquely and install.
+// Hyprland unloads us) unless all required hooks resolve uniquely and install.
 
 #include <hyprland/src/plugins/PluginAPI.hpp>
 #include <hyprland/src/xwayland/XSurface.hpp>
@@ -46,6 +46,10 @@
 #include <hyprland/src/desktop/view/window/WindowPresentation.hpp>
 #include <hyprland/src/desktop/view/window/WindowMetadata.hpp>
 #include <hyprland/src/desktop/view/window/WindowFullscreenPolicy.hpp>
+#include <hyprland/src/render/pass/SurfacePassElement.hpp>
+#include <hyprland/src/render/pass/Pass.hpp>
+#include <hyprland/src/output/Monitor.hpp>
+#include <hyprland/src/desktop/view/WLSurface.hpp>
 #include <hyprland/src/ipc/s2/S2.hpp>
 #include <hyprland/src/protocols/XDGShell.hpp>
 #include <hyprland/src/protocols/XDGDecoration.hpp>
@@ -587,20 +591,12 @@ static bool clickedRecently(const PHLWINDOW& w, int64_t elapsed) {
     return Xcsd::followsClick(surf && clickedWindowSurface() == surf, elapsed);
 }
 
-// Omarchy suppresses app maximize requests on every window and offers its own
-// title bar button instead. x11-csd windows have that bar hidden, so their own
-// maximize button is the only control left. Honour its request through the
-// same fullscreen-controller call Hyprland uses for client requests, but only
-// right after a click on that window, so a maximize the app makes on its own
-// stays suppressed. Unsuppressed windows are left to Hyprland, which would
-// otherwise act on the request a second time.
-// The maximize gate for a self-framed window's own request (EWMH action:
-// 1 add, 0 remove, 2 toggle). The caller has checked the tag and suppression.
-static void honourMaximize(const PHLWINDOW& w, uint32_t action) {
+// Both protocols share the click gate and the fullscreen controller. The
+// caller checks the tag and suppression and interprets the client's request.
+static void honourMaximize(const PHLWINDOW& w, Fullscreen::eFullscreenMode client, std::optional<bool> want) {
     const auto elapsed = msSinceClick();
     const bool clicked = clickedRecently(w, elapsed);
-    const auto client  = Fullscreen::controller()->getFullscreenModes(w).client;
-    dbg("maximize action=%u clicked=%d elapsed=%lld client=%d", action, (int)clicked, (long long)elapsed, (int)client);
+    dbg("maximize want=%d clicked=%d elapsed=%lld client=%d", want ? (int)*want : -1, (int)clicked, (long long)elapsed, (int)client);
     if (!clicked || client == Fullscreen::FSMODE_FULLSCREEN)
         return;
     // A title-bar press may have started a drag, which ends maximize itself.
@@ -609,14 +605,13 @@ static void honourMaximize(const PHLWINDOW& w, uint32_t action) {
         return;
     }
 
-    const bool maximized = client == Fullscreen::FSMODE_MAXIMIZED;
-    const auto want      = Xcsd::requestedMaximized(action, true, maximized);
-    if (!want || *want == maximized)
+    const auto change = Xcsd::maximizeChange(want, client == Fullscreen::FSMODE_MAXIMIZED);
+    if (!change)
         return;
     // One click, one change: a second message in the same second (an app
     // sending VERT and HORZ separately, or maximizing itself) needs a new click.
     g_clickSurface.reset();
-    Fullscreen::controller()->setFullscreenMode(w, std::nullopt, *want ? Fullscreen::FSMODE_MAXIMIZED : Fullscreen::FSMODE_NONE);
+    Fullscreen::controller()->setFullscreenMode(w, std::nullopt, *change ? Fullscreen::FSMODE_MAXIMIZED : Fullscreen::FSMODE_NONE);
     syncReportedMaximize(w);
 }
 
@@ -629,11 +624,11 @@ static void onWmState(xcb_client_message_event_t* e) {
     const uint32_t a1 = e->data.data32[1], a2 = e->data.data32[2];
     const uint32_t vert = HYPRATOMS["_NET_WM_STATE_MAXIMIZED_VERT"], horz = HYPRATOMS["_NET_WM_STATE_MAXIMIZED_HORZ"];
     const bool     namesMaximize = a1 == vert || a1 == horz || a2 == vert || a2 == horz;
-    if (!namesMaximize)
-        return;
-
-    dbg("wmstate maximize xid=0x%x action=%u", e->window, e->data.data32[0]);
-    honourMaximize(w, e->data.data32[0]);
+    const auto client = namesMaximize ? Fullscreen::controller()->getFullscreenModes(w).client : Fullscreen::FSMODE_NONE;
+    if (const auto want = Xcsd::requestedMaximized(e->data.data32[0], namesMaximize, client == Fullscreen::FSMODE_MAXIMIZED)) {
+        dbg("wmstate maximize xid=0x%x action=%u", e->window, e->data.data32[0]);
+        honourMaximize(w, client, want);
+    }
 }
 
 // x11-csd windows have the server bar, and its minimize button, hidden, so the
@@ -723,14 +718,13 @@ static void hkReadProp(void* thisptr, SP<CXWaylandSurface> xs, uint32_t atom, xc
 // Wayland window: the wayland-csd tag from its decoration requests (read again
 // on every commit, since a request can change, e.g. Chromium's "use system
 // title bar"), and its own minimize and maximize buttons answered with the
-// same click gates as X11. No state is reported back: xdg-shell has no
-// minimized state, and Hyprland never reports maximized to Wayland apps.
+// same click gates as X11. xdg-shell has no minimized state.
 struct SWaylandWindow {
     PHLWINDOWREF        window;
     CHyprSignalListener commit, state;
 };
 static std::list<SWaylandWindow> g_wayland;
-static CHyprSignalListener       g_createListener;
+static CHyprSignalListener       g_createListener, g_openListener, g_floatingListener, g_rulesListener;
 
 static SP<CXDGToplevelResource> xdgToplevel(const PHLWINDOW& w) {
     const auto surf = w->resource();
@@ -738,6 +732,46 @@ static SP<CXDGToplevelResource> xdgToplevel(const PHLWINDOW& w) {
         return nullptr;
     const auto xdg = static_cast<CXDGSurfaceRole*>(surf->m_role.get())->m_xdgSurface.lock();
     return xdg ? xdg->m_toplevel.lock() : nullptr;
+}
+
+// Hyprland owns the mode and the pending configure. Its first commit
+// schedules the initial size, then map forces MAXIMIZED before openLate.
+// Correct the same pending array before it goes on the wire. No saved mode:
+// rederive it at each map/layout change and return to stock on untag/unload.
+// The next initial commit after unmap starts again without a layout.
+static void reportWaylandFrame(const PHLWINDOW& w, const SP<CXDGToplevelResource>& toplevel, bool ownFrame) {
+    const auto& resource = toplevel.get()->*get(XcsdPrivate::ToplevelResource{});
+    if (!resource || !resource->resource() || !toplevel->m_owner)
+        return;
+    const bool mapped = XcsdCompat::mapped(w);
+    const bool floating = mapped && w->isFloating();
+    const auto client = mapped ? Fullscreen::controller()->getFullscreenModes(w).client : Fullscreen::FSMODE_NONE;
+    const auto want = Xcsd::xdgFrameStates(ownFrame, mapped, floating, client == Fullscreen::FSMODE_MAXIMIZED);
+    toplevel->setMaximized(want.maximized);
+    // There is no setTiled. Requeue the current size only if an edge changes:
+    // setSize coalesces with pending size/state updates and schedules both
+    // xdg_toplevel.configure and the matching xdg_surface.configure.
+    if (resource->version() < 2)
+        return;
+    auto& states = toplevel->m_pendingApply.states;
+    const auto before = states.size();
+    for (auto edge : {XDG_TOPLEVEL_STATE_TILED_LEFT, XDG_TOPLEVEL_STATE_TILED_RIGHT,
+                      XDG_TOPLEVEL_STATE_TILED_TOP, XDG_TOPLEVEL_STATE_TILED_BOTTOM}) {
+        if (!want.tiled)
+            std::erase(states, edge);
+        else if (std::ranges::find(states, edge) == states.end())
+            states.push_back(edge);
+    }
+    if (states.size() != before)
+        toplevel->setSize(toplevel->m_pendingApply.size);
+}
+
+static void onWaylandLayout(PHLWINDOW w) {
+    try {
+        if (w && XcsdCompat::mapped(w) && hasTag(w, WAYLAND_TAG))
+            if (const auto t = xdgToplevel(w))
+                reportWaylandFrame(w, t, true);
+    } catch (...) {}
 }
 
 // A window's decoration objects, and what it asked each for its frame.
@@ -781,7 +815,7 @@ static SFrameRequests frameRequests(const PHLWINDOW& w, const SP<CXDGToplevelRes
 static void answerFrameRequests(const SFrameRequests& r, const SP<CXDGToplevelResource>& toplevel, bool loaded) {
     const bool own = r.ownFrame();
     if (r.xdg)
-        if (const auto mode = Xcsd::frameModeReply(true, own, loaded, r.xdg->mostRecentlySent))
+        if (const auto mode = Xcsd::frameModeReply(own, loaded, r.xdg->mostRecentlySent))
             if (const auto& res = r.xdg->*get(XcsdPrivate::XdgDecorationResource{}); res && res->resource()) {
                 res->sendConfigure(static_cast<zxdgToplevelDecorationV1Mode>(*mode));
                 r.xdg->mostRecentlySent = *mode;
@@ -789,18 +823,128 @@ static void answerFrameRequests(const SFrameRequests& r, const SP<CXDGToplevelRe
                     owner->scheduleConfigure();
             }
     if (r.kde)
-        if (const auto mode = Xcsd::frameModeReply(true, own, loaded, r.kde->m_mostRecentlySent))
+        if (const auto mode = Xcsd::frameModeReply(own, loaded, r.kde->m_mostRecentlySent))
             if (const auto& res = r.kde->*get(XcsdPrivate::KdeDecorationResource{}); res && res->resource()) {
                 res->sendMode(*mode);
                 r.kde->m_mostRecentlySent = *mode;
             }
 }
 
+// 0.57 starts its crop and hit testing at surface (0,0). Clients with
+// shadows place the visible frame at the committed xdg geometry instead.
+// Translate only transient draw/input/damage coordinates, never layout,
+// client sizes or pending state.
+static CFunctionHook* g_pass   = nullptr;
+static CFunctionHook* g_at     = nullptr;
+static CFunctionHook* g_box    = nullptr;
+static CFunctionHook* g_damage = nullptr;
+
+static Vector2D frameOrigin(const PHLWINDOW& w) {
+    if (!w || !XcsdCompat::mapped(w) || w->backend().isX11() || !w->resource())
+        return {};
+    const auto box = w->backend().geometry().box;
+    const auto size = w->resource()->m_current.size;
+    if (!Xcsd::insetFrame(box.x, box.y, box.w, box.h, size.x, size.y) || !hasTag(w, WAYLAND_TAG))
+        return {};
+    return box.pos();
+}
+
+// Subsurface positions are relative to their root. Popup trees have
+// their own origin and their own view.
+static Vector2D surfaceOrigin(CWLSurfaceResource* surface) {
+    SP<CWLSurfaceResource> root;
+    if (surface && surface->m_role && surface->m_role->role() == SURFACE_ROLE_SUBSURFACE) {
+        const auto sub = static_cast<CSubsurfaceRole*>(surface->m_role.get())->m_subsurface.lock();
+        root = sub ? sub->t1Parent() : nullptr;
+        surface = root.get();
+    }
+    if (!surface || !surface->m_role || surface->m_role->role() != SURFACE_ROLE_XDG_SHELL)
+        return {};
+    const auto hl = surface->m_hlSurface.lock();
+    return hl ? frameOrigin(Desktop::View::CWindow::fromView(hl->view())) : Vector2D{};
+}
+
+static void alignPass(CSurfacePassElement::SRenderData& data) {
+    const auto origin = frameOrigin(data.pWindow);
+    if (origin == Vector2D{})
+        return;
+    if (data.popup) {
+        // The renderer has already subtracted the parent's offset here.
+        data.pos += origin;
+    } else if (data.mainSurface) {
+        // Preserve the existing clip, including workspace animations. Give
+        // the renderer the full surface so its own UV/viewport math still
+        // applies, then clip the shadow back to the original layout box.
+        const auto monitor = data.pMonitor.lock();
+        if (!monitor)
+            return;
+        CBox clip{data.pos - monitor->m_position, Vector2D{data.w, data.h}};
+        clip.scale(monitor->m_scale).round();
+        if (!data.clipBox.empty())
+            clip = clip.intersection(data.clipBox);
+        if (clip.empty())
+            return;
+        data.clipBox = clip;
+        data.pos -= origin;
+        const auto extra = data.surface->m_current.size - data.pWindow->backend().geometry().box.size();
+        data.w += extra.x;
+        data.h += extra.y;
+    } else
+        data.localPos -= origin;
+}
+
+static void hkPass(Render::CRenderPass* self, UP<IPassElement>&& element) {
+    if (element && element->type() == EK_SURFACE)
+        alignPass(static_cast<CSurfacePassElement*>(element.get())->m_data);
+    reinterpret_cast<decltype(&hkPass)>(g_pass->m_original)(self, std::move(element));
+}
+
+static std::pair<SP<CWLSurfaceResource>, Vector2D> hkAt(CWLSurfaceResource* self, const Vector2D& pos, bool input) {
+    const auto offset = input && self->m_role && self->m_role->role() == SURFACE_ROLE_XDG_SHELL ? surfaceOrigin(self) : Vector2D{};
+    return reinterpret_cast<decltype(&hkAt)>(g_at->m_original)(self, pos + offset, input);
+}
+
+// Held-button motion uses the global surface box instead of at(). Damage
+// is also intersected with this box's size before translation to the output.
+static std::optional<CBox> hkBox(const Desktop::View::CWLSurface* self) {
+    auto box = reinterpret_cast<decltype(&hkBox)>(g_box->m_original)(self);
+    if (box) {
+        const auto surf = self->resource();
+        const auto origin = surfaceOrigin(surf.get());
+        if (origin != Vector2D{}) {
+            box->translate(-origin);
+            if (surf->m_role->role() == SURFACE_ROLE_XDG_SHELL)
+                *box = CBox{box->pos(), surf->m_current.size};
+        }
+    }
+    return box;
+}
+
+// Hyprland passes the window or subsurface position separately from that box.
+static void hkDamage(Render::IHyprRenderer* self, SP<CWLSurfaceResource> surface, double x, double y, double scale) {
+    const auto origin = surfaceOrigin(surface.get());
+    reinterpret_cast<decltype(&hkDamage)>(g_damage->m_original)(self, std::move(surface), x - origin.x, y - origin.y, scale);
+}
+
 // Judge the window's frame, tell it the matching mode, tag it.
-static void syncFrame(const PHLWINDOW& w, const SP<CXDGToplevelResource>& toplevel) {
+static void syncFrame(const PHLWINDOW& w, const SP<CXDGToplevelResource>& toplevel, bool atMap = false) {
     const auto r = frameRequests(w, toplevel);
+    const bool own = r.ownFrame();
+    if (Xcsd::needsFrameReport(own, hasTag(w, WAYLAND_TAG), atMap || !XcsdCompat::mapped(w)))
+        reportWaylandFrame(w, toplevel, own);
     answerFrameRequests(r, toplevel, true);
-    setTag(w, r.ownFrame(), WAYLAND_TAG);
+    setTag(w, own, WAYLAND_TAG);
+}
+
+// The first buffer emits map instead of commit. Re-read the requests here:
+// the plugin may have loaded after the initial empty commit, or the client
+// may have changed its decoration request before attaching that buffer.
+static void onWaylandMap(PHLWINDOW w) {
+    try {
+        if (w && !w->backend().isX11() && XcsdCompat::mapped(w))
+            if (const auto t = xdgToplevel(w))
+                syncFrame(w, t, true);
+    } catch (...) {}
 }
 
 // Hyprland tells each toplevel it supports fullscreen and maximize, not
@@ -846,8 +990,14 @@ static void onWaylandState(const PHLWINDOW& w, const SP<CXDGToplevelResource>& t
     }
     // Omarchy's bar answers maximize for windows it decorates; self-framed
     // windows only have their own button. Unsuppressed requests are Hyprland's.
-    if (toplevel->m_state.requestsMaximize && hasTag(w, WAYLAND_TAG) && XcsdCompat::suppressesMaximize(w))
-        honourMaximize(w, Xcsd::XDG_MAXIMIZE_ACTION);
+    if (const auto request = toplevel->m_state.requestsMaximize; request && hasTag(w, WAYLAND_TAG) && XcsdCompat::suppressesMaximize(w)) {
+        const auto client = Fullscreen::controller()->getFullscreenModes(w).client;
+        honourMaximize(w, client, request);
+        // Reconcile even a denied request with the controller's current mode.
+        reportWaylandFrame(w, toplevel, true);
+        // xdg-shell requires a configure even for a denied or redundant request.
+        toplevel->setSize(toplevel->m_pendingApply.size);
+    }
 }
 
 // reconfigure: the window may already have had its first configure (load sweep).
@@ -857,7 +1007,6 @@ static void trackWayland(const PHLWINDOW& w, bool reconfigure) {
     const auto toplevel = xdgToplevel(w);
     if (!toplevel)
         return;
-    advertiseMinimize(toplevel, true, reconfigure);
     g_wayland.remove_if([&w](const SWaylandWindow& e) { return e.window.expired() || e.window.lock() == w; });
     PHLWINDOWREF              ref = w;
     WP<CXDGToplevelResource>  tl  = toplevel;
@@ -882,6 +1031,7 @@ static void trackWayland(const PHLWINDOW& w, bool reconfigure) {
     // the toplevel), so it is judged on its commits; the first comes before map.
     if (XcsdCompat::mapped(w))
         syncFrame(w, toplevel);
+    advertiseMinimize(toplevel, true, reconfigure);
 }
 #endif
 
@@ -921,15 +1071,17 @@ static void clearTags() {
         if (XcsdCompat::x11id(w))
             setTag(w, false);
         else {
-            setTag(w, false, WAYLAND_TAG);
 #ifdef XCSD_HYPRLAND_057
             // Back to Hyprland's answers: no minimize, server-side frames (the
             // bar returns with the tag gone).
             if (const auto toplevel = xdgToplevel(w)) {
+                if (hasTag(w, WAYLAND_TAG))
+                    reportWaylandFrame(w, toplevel, false);
                 answerFrameRequests(frameRequests(w, toplevel), toplevel, false);
                 advertiseMinimize(toplevel, false, true);
             }
 #endif
+            setTag(w, false, WAYLAND_TAG);
         }
     }
 }
@@ -974,7 +1126,11 @@ static void forgetHooks() {
     g_closeListener.reset();
     g_specialListener.reset();
 #ifdef XCSD_HYPRLAND_057
+    g_pass = g_at = g_box = g_damage = nullptr;
     g_createListener.reset();
+    g_openListener.reset();
+    g_floatingListener.reset();
+    g_rulesListener.reset();
     g_wayland.clear();
 #endif
     clearIconic();
@@ -1032,6 +1188,9 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         g_fullscreenListener = Event::bus()->m_events.window.fullscreen.listen([](PHLWINDOW w) {
             try {
                 syncReportedMaximize(w);
+#ifdef XCSD_HYPRLAND_057
+                onWaylandLayout(w);
+#endif
             } catch (...) {}
         });
         g_moveListener = Event::bus()->m_events.window.moveToWorkspace.listen([](PHLWINDOW w, PHLWORKSPACE ws) {
@@ -1060,10 +1219,23 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         });
         g_closeListener = Event::bus()->m_events.window.close.listen([](PHLWINDOW w) {
             try {
+                // A Wayland surface can remap before the click grace expires.
+                if (w && w->resource() == clickedWindowSurface())
+                    g_clickSurface.reset();
                 stepIconic(w, Xcsd::IconicEvent::Unmapped);
             } catch (...) {}
         });
 #ifdef XCSD_HYPRLAND_057
+        g_pass   = hookExact("CRenderPass3add", SIG_PASS, (void*)&hkPass);
+        g_at     = hookExact("CWLSurfaceResource2at", SIG_AT, (void*)&hkAt);
+        g_box    = hookExact("getSurfaceBoxGlobal", SIG_BOX, (void*)&hkBox);
+        g_damage = hookExact("damageSurface", SIG_DAMAGE, (void*)&hkDamage);
+        g_openListener = Event::bus()->m_events.window.openLate.listen(onWaylandMap);
+        g_floatingListener = Event::bus()->m_events.window.floating.listen(onWaylandLayout);
+        // A client-only mode change updates rules but skips window.fullscreen.
+        // Keep the latter too: hidden windows skip rule updates. Unchanged
+        // pending flags don't schedule a configure.
+        g_rulesListener = Event::bus()->m_events.window.updateRules.listen(onWaylandLayout);
         // Before the first configure, so the tag is set before rules apply at map.
         g_createListener = Event::bus()->m_events.window.create.listen([](PHLWINDOW w) {
             try {

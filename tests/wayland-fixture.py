@@ -2,10 +2,11 @@
 """Small native GTK fixture; run with python3 -I, MODE and TITLE.
 
 JSON commands on stdin: controls, minimize, minimize-twice, maximize,
-unmaximize, quit.
+unmaximize, child, quit.
 Settings are local to this process. No desktop settings are written.
 """
 import json
+import subprocess
 import sys
 
 import gi
@@ -56,7 +57,7 @@ def controls():
             walk(child)
 
     walk(window)
-    emit('controls', buttons=found, width=window.get_allocated_width(), height=window.get_allocated_height(),
+    emit('controls', buttons=found, saved_size=list(window.get_default_size()), width=window.get_allocated_width(), height=window.get_allocated_height(),
          surface_transform=list(window.get_surface_transform()) if GTK4 else None,
          maximized=window.is_maximized() if GTK4 else bool(window.get_window().get_state() & 4))
     return False
@@ -72,6 +73,12 @@ def command(source, condition):
         op = request['command']
         if op == 'controls':
             controls()
+        elif op == 'child':
+            # Swallow uses real process ancestry. Keep the child's stdin open
+            # and let the driver close both windows as one process group.
+            window.child_process = subprocess.Popen(
+                [sys.executable, '-I', __file__, 'gtk3-plain', TITLE + '-child'],
+                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         elif op == 'quit':
             app.quit()
         elif op in ('minimize', 'minimize-twice'):
@@ -92,7 +99,8 @@ def activate(application):
     settings = Gtk.Settings.get_default()
     settings.set_property('gtk-decoration-layout', ':minimize,maximize,close')
     window = Gtk.ApplicationWindow(application=application, title=TITLE)
-    window.set_default_size(800, 560)
+    size = tuple(map(int, sys.argv[3:5])) if len(sys.argv) > 3 else (800, 560)
+    window.set_default_size(*size)
     if GTK4 or MODE == 'gtk3-headerbar':
         header = Gtk.HeaderBar()
         header.set_decoration_layout(':minimize,maximize,close')

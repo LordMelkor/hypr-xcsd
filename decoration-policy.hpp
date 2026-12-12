@@ -84,21 +84,49 @@ constexpr bool drawsOwnFrame(FrameAsk xdg, FrameAsk kde) {
 // every request, and a conforming client then draws no frame: with the bar
 // hidden it would have none. So a window judged to draw its own frame is told
 // "client" while the plugin is loaded, and "server" (Hyprland's answer) again
-// otherwise. nullopt: no object, or it already has that mode.
-constexpr std::optional<uint32_t> frameModeReply(bool present, bool ownFrame, bool loaded, uint32_t sentMode) {
+// otherwise. nullopt: the object already has that mode.
+constexpr std::optional<uint32_t> frameModeReply(bool ownFrame, bool loaded, uint32_t sentMode) {
     const uint32_t want = ownFrame && loaded ? 1 : 2;
-    if (!present || sentMode == want)
+    if (sentMode == want)
         return std::nullopt;
     return want;
 }
 
-// A Wayland app's own maximize request, as an EWMH _NET_WM_STATE action for
-// requestedMaximized: always a toggle (2). Hyprland never reports maximized to
-// Wayland apps and sends them tiled states, so toolkits guess their own state
-// (GTK4 sends unset_maximized from its first click); whichever they send, the
-// user clicked the one maximize button. Hyprland's own handling of unsuppressed
-// requests (CWaylandBackend's stateChanged) toggles the same way.
-constexpr uint32_t XDG_MAXIMIZE_ACTION = 2;
+// Initial commit resets a remap; map overwrites client flags even if the
+// tag hasn't changed. Ordinary commits need a report only on transitions.
+// Never rewrite stock flags for a window that stayed server-decorated.
+constexpr bool needsFrameReport(bool ownFrame, bool tagged, bool initialOrMap) {
+    return ownFrame != tagged || (ownFrame && initialOrMap);
+}
+
+// Hyprland seeds every v2+ toplevel with all four tiled edges, then
+// forces maximized at map to discourage CSD. Restore those defaults on
+// untag/unload. Before map a self-framed window has no layout yet.
+struct XdgFrameStates {
+    bool maximized;
+    bool tiled;
+    constexpr bool operator==(const XdgFrameStates&) const = default;
+};
+constexpr XdgFrameStates xdgFrameStates(bool ownFrame, bool mapped, bool floating, bool maximized) {
+    if (!ownFrame)
+        return {mapped, true};
+    return {mapped && maximized, mapped && !floating};
+}
+
+// A frame may include subsurfaces outside the root. Only compensate
+// when the entire xdg geometry is inset in the committed main surface.
+constexpr bool insetFrame(double x, double y, double w, double h, double sw, double sh) {
+    return (x > 0 || y > 0) && x >= 0 && y >= 0 && w > 0 && h > 0 && x + w <= sw && y + h <= sh;
+}
+
+// xdg-shell set/unset supplies the desired state directly. X11 first
+// translates its EWMH action with requestedMaximized. Only a change consumes
+// the click. A Wayland echo still gets a configure.
+constexpr std::optional<bool> maximizeChange(std::optional<bool> request, bool maximized) {
+    if (request == maximized)
+        return std::nullopt;
+    return request;
+}
 
 // What an app that asked to be minimized is told, per window. Hyprland has
 // no minimized state; the desktop minimizes by moving the window to a special

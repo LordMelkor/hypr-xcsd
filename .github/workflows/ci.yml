@@ -1,7 +1,7 @@
 # Builds and tests hypr-xcsd on every push and weekly against two Hyprlands:
 #   - 0.56.2, from an Arch Linux Archive snapshot (the version Omarchy shipped
 #     when this was written), so the supported release keeps building;
-#   - Arch's latest, as an early warning. hypr-xcsd hooks two Hyprland
+#   - Arch's latest, as an early warning. hypr-xcsd hooks Hyprland
 #     internals; when a release changes them this usually fails before that
 #     release reaches an Omarchy machine (not guaranteed: it can land between
 #     runs). Neither job loads the plugin or tests dragging.
